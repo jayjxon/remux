@@ -1,0 +1,20 @@
+name: Fork Image
+
+on:
+  push:
+    branches:
+      - fork-image
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      version: item-media-sources
+      docker_tags: "-t ghcr.io/jayjxon/remux:item-media-sources"
+      desktop: false
+    secrets: inherit
