@@ -1195,6 +1195,23 @@ mod tests {
         );
     }
 
+    /// A stream whose upstream needs headers is not something a client can
+    /// open itself: the headers are ours to send, so it must stay on the relay
+    /// and must never be the target of an `http_redirect_stream` 302.
+    #[test]
+    fn a_stream_that_needs_request_headers_is_not_client_reachable() {
+        let descriptor = StreamDescriptor::Http {
+            url: "https://cdn.example.com/movie.mp4".into(),
+            request_headers: [(
+                "Referer".to_string(),
+                "https://example.com/".to_string(),
+            )]
+            .into(),
+            response_headers: Default::default(),
+        };
+        assert_eq!(descriptor.client_reachable_url(), None);
+    }
+
     /// Dispatcharr's channel URLs name no `.m3u8`, and on a tailnet their host
     /// is CGNAT, which only we can reach.
     #[test]
