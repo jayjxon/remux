@@ -1356,7 +1356,9 @@ impl AddonRuntime {
 }
 
 /// How long one addon's streams for an item are reused before it is asked again.
-pub(crate) const STREAMS_TTL_SECS: i64 = 60;
+/// This fork caches for five minutes: item details resolve sources eagerly, and
+/// the stream addons rate-limit (Cloudflare answers 503) when browsed quickly.
+pub(crate) const STREAMS_TTL_SECS: i64 = 300;
 
 /// The addons among `addons` with no streams fetched for `media_id`, or
 /// fetched more than [`STREAMS_TTL_SECS`] ago.
