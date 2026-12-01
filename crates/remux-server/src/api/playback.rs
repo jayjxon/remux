@@ -1656,32 +1656,23 @@ async fn videos_stream_inner(
             return Ok(axum::response::Redirect::temporary(url).into_response());
         }
         // If the producing addon has http_redirect_stream enabled, issue a 302
-        // directly to the stream URL instead of proxying bytes through remux —
-        // unless the URL's host is only reachable from remux's own network, in
-        // which case a client redirected there would just fail to connect.
-        if let (Some(addon_id), crate::stream::StreamDescriptor::Http { url, .. }) =
-            (si.addon_id, &descriptor)
+        // directly to the stream URL instead of proxying bytes through remux.
+        // Only a URL the client can fetch on its own qualifies:
+        // `client_reachable_url` returns None for an internal host, and for one
+        // that needs request headers only remux would send — a client
+        // redirected to either just fails to connect or is rejected.
+        if let (Some(addon_id), Some(url)) =
+            (si.addon_id, descriptor.client_reachable_url())
         {
-            // Fail closed: a URL we can't parse, or one with no host, is not
-            // confirmed reachable by the client either — treat it as internal
-            // rather than defaulting to allowing the redirect.
-            let host_is_internal = url::Url::parse(url)
-                .ok()
-                .and_then(|u| {
-                    u.host_str()
-                        .map(crate::stream::is_internal_host)
+            if state
+                .ctx
+                .addons
+                .get(addon_id)
+                .map(|a| {
+                    a.row
+                        .http_redirect_stream
                 })
-                .unwrap_or(true);
-            if !host_is_internal
-                && state
-                    .ctx
-                    .addons
-                    .get(addon_id)
-                    .map(|a| {
-                        a.row
-                            .http_redirect_stream
-                    })
-                    .unwrap_or(false)
+                .unwrap_or(false)
             {
                 return Ok(axum::response::Redirect::temporary(url).into_response());
             }
