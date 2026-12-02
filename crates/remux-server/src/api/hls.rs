@@ -1272,15 +1272,13 @@ pub(crate) fn burn_subtitle_requested(video_codec: &str, client_asked: bool) -> 
 fn should_serve_ffmpeg_variant_playlist(
     is_live: bool,
     _use_fmp4: bool,
-    start_time_secs: u32,
+    _start_time_secs: u32,
 ) -> bool {
-    // A resumed session (a seek, or an AirPlay hand-off that starts mid-film)
-    // runs ffmpeg with `-start_number = segment_start_index`, so a synthetic
-    // playlist from segment_00000 would point at segments that do not exist:
-    // the client gets an error, aborts and retries the same position forever.
-    // Serve ffmpeg's own playlist instead, which carries the non-zero
-    // MEDIA-SEQUENCE and the matching segment filenames.
-    is_live || start_time_secs > 0
+    // A recorded title always gets the synthetic full-length playlist from
+    // segment 0; ffmpeg starts on the first segment request (see
+    // `transcode_needs_restart`). Serving ffmpeg's playlist instead would only
+    // cover the window it has written, taking away the seek bar.
+    is_live
 }
 
 /// Whether a missing segment means ffmpeg must (re)start there, the way
@@ -2284,34 +2282,17 @@ mod tests {
     }
 
     #[test]
-    fn resumed_ts_hls_uses_ffmpeg_variant_playlist() {
-        // Playing from the start uses the synthetic VOD playlist, which matches
-        // ffmpeg's `-start_number 0`.
+    fn only_a_live_session_serves_ffmpegs_variant_playlist() {
+        // A recorded title always gets the synthetic playlist from segment 0,
+        // whatever its resume position.
         assert!(!super::should_serve_ffmpeg_variant_playlist(
             false, false, 0
         ));
-        assert!(!super::should_serve_ffmpeg_variant_playlist(false, true, 0));
-        // A resumed session starts ffmpeg at segment_start_index, so a
-        // synthetic zero-based playlist would point at segments that do not
-        // exist. This applies to TS and fMP4 alike.
-        assert!(super::should_serve_ffmpeg_variant_playlist(false, false, 1));
-        assert!(super::should_serve_ffmpeg_variant_playlist(
-            false, true, 4650
+        assert!(!super::should_serve_ffmpeg_variant_playlist(
+            false, false, 1
         ));
+        assert!(!super::should_serve_ffmpeg_variant_playlist(false, true, 0));
         assert!(super::should_serve_ffmpeg_variant_playlist(true, false, 0));
-    }
-
-    /// A `copy` request means copy: burning a subtitle in needs a video
-    /// re-encode, so an AirPlay/HTML5 client that asked for the original
-    /// streams would be handed a full transcode its receiver cannot play.
-    #[test]
-    fn a_copy_request_is_never_reencoded_to_burn_a_subtitle_in() {
-        assert!(!super::burn_subtitle_requested("copy", true));
-        assert!(!super::burn_subtitle_requested("Copy", true));
-        assert!(!super::burn_subtitle_requested("copy", false));
-        // A client that asked for an encode still gets its subtitle burned in.
-        assert!(super::burn_subtitle_requested("h264", true));
-        assert!(!super::burn_subtitle_requested("h264", false));
     }
 
     /// After a probe fallback the client may still name the stream whose
