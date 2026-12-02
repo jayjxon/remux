@@ -198,6 +198,194 @@ impl SearchAddon for TmdbAddon {
                 HashMap::new()
             })
     }
+
+    async fn person_credits(
+        &self,
+        person: &db::Media,
+        ctx: &AppContext,
+        language: Option<&MetadataLanguage>,
+    ) -> Result<(Vec<db::Media>, HashMap<Uuid, String>)> {
+        let Some(person_id) = person
+            .external_ids
+            .tmdb
+        else {
+            return Ok(Default::default());
+        };
+        let config = crate::db::Settings::get_config(&ctx.db).await?;
+        let client = tmdb_client(
+            config.get_tmdb_key(),
+            &ctx.config
+                .tmdb_base_url,
+        )?;
+        let fetch = |language: Option<String>| {
+            client.execute(
+                sdks::tmdb::PersonCombinedCreditsEndpoint {
+                    person_id,
+                    language,
+                }
+                .with_cache(Duration::from_secs(86400)),
+            )
+        };
+        // The stubs keep the server-language titles, like search results;
+        // the reader's language only changes what they see.
+        let server_language = config
+            .preferred_metadata_language
+            .clone();
+        let reader_language = language
+            .map(sdks::tmdb::language_param)
+            .filter(|l| server_language.as_ref() != Some(l));
+        let (credits, translated) = futures::join!(fetch(server_language), async {
+            match reader_language {
+                Some(language) => Some(fetch(Some(language)).await),
+                None => None,
+            }
+        });
+        let credits = credits?;
+        let titles = match translated {
+            Some(Ok(translated)) => person_credit_titles(&credits, &translated),
+            Some(Err(error)) => {
+                warn!(%error, "TMDB translated person credits failed");
+                HashMap::new()
+            }
+            None => HashMap::new(),
+        };
+        Ok((person_credit_stubs(&credits), titles))
+    }
+}
+
+/// A credit's title, keyed by the id its stub gets.
+fn person_credit_title(c: &sdks::tmdb::PersonCredit) -> Option<(Uuid, &str)> {
+    use sdks::tmdb::CreditMediaType;
+    let (kind, title) = match c.media_type {
+        CreditMediaType::Movie => (
+            db::MediaKind::Movie,
+            c.title
+                .as_deref()?,
+        ),
+        CreditMediaType::Tv => (
+            db::MediaKind::Series,
+            c.name
+                .as_deref()?,
+        ),
+        CreditMediaType::Other => return None,
+    };
+    Some((
+        common::stable_media_uuid(&kind, &format!("tmdb:{}", c.id)),
+        title,
+    ))
+}
+
+/// The titles in `translated` that differ from the server-language ones in
+/// `credits`, keyed by stub id.
+fn person_credit_titles(
+    credits: &sdks::tmdb::PersonCombinedCredits,
+    translated: &sdks::tmdb::PersonCombinedCredits,
+) -> HashMap<Uuid, String> {
+    let all = |c: &sdks::tmdb::PersonCombinedCredits| {
+        c.cast
+            .iter()
+            .chain(
+                c.crew
+                    .iter(),
+            )
+            .filter_map(person_credit_title)
+            .map(|(id, title)| (id, title.to_string()))
+            .collect::<HashMap<Uuid, String>>()
+    };
+    let server = all(credits);
+    all(translated)
+        .into_iter()
+        .filter(|(id, title)| {
+            !title
+                .trim()
+                .is_empty()
+                && server.get(id) != Some(title)
+        })
+        .collect()
+}
+
+/// Talk and news shows: a guest spot there isn't part of a filmography.
+const NON_FILMOGRAPHY_TV_GENRES: [i64; 2] = [10767, 10763];
+
+/// At most this many titles per person, the most popular ones.
+const MAX_PERSON_CREDITS: usize = 200;
+
+/// A person's movies and shows, cast and crew, as stubs: one per title, the
+/// most popular ones, newest first.
+fn person_credit_stubs(credits: &sdks::tmdb::PersonCombinedCredits) -> Vec<db::Media> {
+    use sdks::tmdb::CreditMediaType;
+    let mut seen = BTreeSet::new();
+    let mut picked: Vec<&sdks::tmdb::PersonCredit> = credits
+        .cast
+        .iter()
+        .chain(
+            credits
+                .crew
+                .iter(),
+        )
+        // Search leaves adult titles out (`include_adult=false`); so do these.
+        .filter(|c| !c.adult)
+        .filter(|c| match c.media_type {
+            CreditMediaType::Movie => true,
+            CreditMediaType::Tv => !c
+                .genre_ids
+                .iter()
+                .any(|g| NON_FILMOGRAPHY_TV_GENRES.contains(g)),
+            CreditMediaType::Other => false,
+        })
+        .filter(|c| seen.insert((c.media_type == CreditMediaType::Tv, c.id)))
+        .collect();
+    picked.sort_by(|a, b| {
+        b.popularity
+            .unwrap_or(0.0)
+            .total_cmp(
+                &a.popularity
+                    .unwrap_or(0.0),
+            )
+    });
+    picked.truncate(MAX_PERSON_CREDITS);
+    let mut stubs: Vec<db::Media> = picked
+        .into_iter()
+        .filter_map(|c| match c.media_type {
+            CreditMediaType::Movie => {
+                Some(movie_result_to_stub(sdks::tmdb::MovieSearchResult {
+                    id: c.id,
+                    title: c
+                        .title
+                        .clone()?,
+                    original_title: None,
+                    original_language: None,
+                    release_date: c.release_date,
+                    poster_path: c
+                        .poster_path
+                        .clone(),
+                    popularity: c.popularity,
+                }))
+            }
+            CreditMediaType::Tv => {
+                Some(series_result_to_stub(sdks::tmdb::SeriesSearchResult {
+                    id: c.id,
+                    name: c
+                        .name
+                        .clone()?,
+                    original_name: None,
+                    original_language: None,
+                    first_air_date: c.first_air_date,
+                    poster_path: c
+                        .poster_path
+                        .clone(),
+                    popularity: c.popularity,
+                }))
+            }
+            CreditMediaType::Other => None,
+        })
+        .collect();
+    // Undated (announced) titles last.
+    stubs.sort_by(|a, b| {
+        b.released_at
+            .cmp(&a.released_at)
+    });
+    stubs
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,6 +1286,66 @@ fn rating_age(label: &str, country: &str) -> Option<i32> {
         .or_else(|| crate::localization::ratings::resolve_rating_age(Some(label), None))
 }
 
+/// At most this many series cast members, the ones in the most episodes.
+/// Long-running shows list hundreds of one-episode actors in
+/// `aggregate_credits` (Friends has 701); those stay on their episodes as
+/// guest stars.
+const MAX_SERIES_CAST: usize = 50;
+
+/// A series' credits with the cast taken from `aggregate_credits`, so actors
+/// who left before the latest season are kept. Each actor gets the character
+/// they played in the most episodes. Falls back to `credits` when TMDB sent no
+/// aggregate cast. The crew always comes from `credits`.
+fn series_credits(
+    credits: Option<&sdks::tmdb::Credits>,
+    aggregate: Option<&sdks::tmdb::AggregateCredits>,
+) -> Option<sdks::tmdb::Credits> {
+    let Some(aggregate) = aggregate.filter(|a| {
+        !a.cast
+            .is_empty()
+    }) else {
+        return credits.cloned();
+    };
+    let mut cast: Vec<&sdks::tmdb::AggregateCastMember> = aggregate
+        .cast
+        .iter()
+        .collect();
+    cast.sort_by_key(|m| (std::cmp::Reverse(m.total_episode_count), m.order));
+    let cast = cast
+        .into_iter()
+        .take(MAX_SERIES_CAST)
+        .enumerate()
+        .map(|(i, m)| sdks::tmdb::CastMember {
+            id: m.id,
+            name: m
+                .name
+                .clone(),
+            character: m
+                .roles
+                .iter()
+                .max_by_key(|r| r.episode_count)
+                .and_then(|r| {
+                    r.character
+                        .clone()
+                })
+                .filter(|c| !c.is_empty()),
+            profile_path: m
+                .profile_path
+                .clone(),
+            order: i as i32,
+        })
+        .collect();
+    Some(sdks::tmdb::Credits {
+        cast,
+        crew: credits
+            .map(|c| {
+                c.crew
+                    .clone()
+            })
+            .unwrap_or_default(),
+    })
+}
+
 fn build_person_relations(
     left_media_id: uuid::Uuid,
     credits: &sdks::tmdb::Credits,
@@ -1734,7 +1982,8 @@ async fn fetch_tmdb_meta(
                         .preferred_metadata_language
                         .as_deref(),
                 ))
-                .with_translations();
+                .with_translations()
+                .with_aggregate_credits();
                 let tv_details = client
                     .execute(endpoint.with_cache(Duration::from_secs(360)))
                     .await?;
@@ -1915,8 +2164,15 @@ async fn fetch_tmdb_meta(
                     )
                     .await;
                 }
-                if let Some(credits) = &tv_details.credits {
-                    relations.extend(build_person_relations(media.id, credits));
+                if let Some(credits) = series_credits(
+                    tv_details
+                        .credits
+                        .as_ref(),
+                    tv_details
+                        .aggregate_credits
+                        .as_ref(),
+                ) {
+                    relations.extend(build_person_relations(media.id, &credits));
                 }
                 if let Some(companies) = &tv_details.production_companies {
                     relations.extend(build_studio_relations(media.id, companies));
@@ -2011,6 +2267,17 @@ async fn fetch_tmdb_meta(
                     return Ok(None);
                 };
                 let mut patch = db::Media::from(ep);
+                if let Some(guest_stars) = ep
+                    .guest_stars
+                    .as_ref()
+                    .filter(|g| !g.is_empty())
+                {
+                    let credits = sdks::tmdb::Credits {
+                        cast: guest_stars.clone(),
+                        crew: vec![],
+                    };
+                    patch.relations = Some(build_person_relations(media.id, &credits));
+                }
                 for lang in translation_languages(ctx, config)
                     .await
                     .iter()
@@ -3282,7 +3549,11 @@ mod tests {
         crate::integration_test::new_test_server_with_config(crate::Config {
             database_url: Some("sqlite::memory:".into()),
             torrent_http_port: None,
+            // The default peer port range is shared by every test process
+            // and server, so parallel tests clash on it.
+            torrent_peer_port: None,
             disable_dht: true,
+            disable_startup_tasks: true,
             tmdb_base_url: mock.base_url(),
             ..Default::default()
         })
@@ -4287,5 +4558,356 @@ mod tests {
             )]
         );
         translated_season.assert_hits(1);
+    }
+
+    // The SDK's HTTP cache is process-wide and keyed on the url, and httpmock
+    // pools its servers (so a port, and with it a url, is reused from test to
+    // test). Each test that mocks person credits therefore uses its own
+    // person id (31, 32 here and 33 in api::items) so no two share a url.
+    #[tokio::test]
+    async fn person_credits_list_unstored_titles_once_newest_first() {
+        let tmdb = httpmock::MockServer::start();
+        let credits = tmdb.mock(|when, then| {
+            when.path("/person/31/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "cast": [
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                        { "id": 129, "media_type": "movie", "title": "Spirited Away", "release_date": "2001-07-20", "popularity": 40.0 },
+                        { "id": 4, "media_type": "tv", "name": "Late Show", "first_air_date": "2015-09-08", "genre_ids": [10767, 35] },
+                        { "id": 4613, "media_type": "tv", "name": "Band of Brothers", "first_air_date": "2001-09-09", "genre_ids": [18], "popularity": 30.0 },
+                        { "id": 9, "media_type": "movie", "title": "Announced", "release_date": "", "popularity": 1.0 },
+                        { "id": 77, "media_type": "movie", "title": "Adult", "adult": true, "release_date": "2010-01-01", "popularity": 60.0 }
+                    ],
+                    "crew": [
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 }
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let stored = db::Media {
+            id: common::stable_media_uuid(&db::MediaKind::Movie, "tmdb:129"),
+            title: "Spirited Away".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                tmdb: Some(129),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db::Media::upsert(&ctx.db, &[stored])
+            .await
+            .unwrap();
+        let person = db::Media {
+            id: Uuid::new_v4(),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(31),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let titles = |credits: Vec<db::Media>| -> Vec<String> {
+            credits
+                .into_iter()
+                .map(|m| m.title)
+                .collect()
+        };
+        let first = ctx
+            .addons
+            .person_credits(&person, ctx, None, None)
+            .await
+            .0;
+        assert_eq!(
+            titles(first),
+            vec!["Band of Brothers", "Forrest Gump", "Announced"],
+            "stored titles, talk shows and adult titles are left out"
+        );
+        let again = ctx
+            .addons
+            .person_credits(&person, ctx, None, None)
+            .await
+            .0;
+        assert_eq!(again.len(), 3);
+        credits.assert_hits(1);
+
+        let unknown = db::Media {
+            external_ids: db::ExternalIds::default(),
+            ..person
+        };
+        assert!(
+            ctx.addons
+                .person_credits(&unknown, ctx, None, None)
+                .await
+                .0
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn person_credits_show_titles_in_the_readers_language() {
+        let tmdb = httpmock::MockServer::start();
+        let translated = tmdb.mock(|when, then| {
+            when.path("/person/32/combined_credits")
+                .query_param("language", "es");
+            then.status(200)
+                .json_body(serde_json::json!({ "cast": [
+                    { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                    { "id": 4613, "media_type": "tv", "name": "Hermanos de sangre", "first_air_date": "2001-09-09", "popularity": 30.0 }
+                ]}));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/person/32/combined_credits")
+                .query_param("language", "en");
+            then.status(200)
+                .json_body(serde_json::json!({ "cast": [
+                    { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                    { "id": 4613, "media_type": "tv", "name": "Band of Brothers", "first_air_date": "2001-09-09", "popularity": 30.0 }
+                ]}));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let person = db::Media {
+            id: Uuid::new_v4(),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids: db::ExternalIds {
+                tmdb: Some(32),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let es: MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+
+        let (credits, titles) = ctx
+            .addons
+            .person_credits(&person, ctx, None, Some(&es))
+            .await;
+        let band = common::stable_media_uuid(&db::MediaKind::Series, "tmdb:4613");
+        // The stub keeps the server-language title; the reader sees theirs.
+        assert!(
+            credits
+                .iter()
+                .any(|m| m.id == band && m.title == "Band of Brothers")
+        );
+        assert_eq!(
+            titles,
+            HashMap::from([(band, "Hermanos de sangre".to_string())])
+        );
+        translated.assert_hits(1);
+    }
+
+    /// The actors a patch credits, as (TMDB id, character), in weight order.
+    fn credited_actors(patch: &db::Media) -> Vec<(i64, Option<String>)> {
+        let mut actors: Vec<_> = patch
+            .relations
+            .iter()
+            .flatten()
+            .filter(|(rel, _)| rel.role == Some(db::RelationRole::Actor))
+            .collect();
+        actors.sort_by_key(|(rel, _)| rel.weight);
+        actors
+            .into_iter()
+            .map(|(rel, person)| {
+                (
+                    person
+                        .external_ids
+                        .tmdb
+                        .unwrap(),
+                    rel.character
+                        .clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// A series is credited with everyone who was in it, not only the latest
+    /// season's cast: the ones in the most episodes first, each with the
+    /// character they played most, at most `MAX_SERIES_CAST` of them. The crew
+    /// still comes from `credits`.
+    #[tokio::test]
+    async fn series_cast_comes_from_every_season() {
+        let tmdb = httpmock::MockServer::start();
+        let mut aggregate_cast = vec![
+            serde_json::json!({
+                "id": 1, "name": "Left After Season One", "order": 7,
+                "total_episode_count": 24,
+                "roles": [
+                    { "character": "Cameo", "episode_count": 1 },
+                    { "character": "Lead", "episode_count": 23 }
+                ]
+            }),
+            serde_json::json!({
+                "id": 2, "name": "Still Here", "order": 0,
+                "total_episode_count": 10,
+                "roles": [{ "character": "Friend", "episode_count": 10 }]
+            }),
+        ];
+        aggregate_cast.extend((100..160).map(|id| {
+            serde_json::json!({
+                "id": id, "name": format!("Guest {id}"), "order": id,
+                "total_episode_count": 1,
+                "roles": [{ "character": "", "episode_count": 1 }]
+            })
+        }));
+        let detail = tmdb.mock(|when, then| {
+            when.path("/tv/2002")
+                .matches(|req| {
+                    req.query_params
+                        .as_ref()
+                        .is_some_and(|q| {
+                            q.iter()
+                                .any(|(k, v)| {
+                                    k == "append_to_response"
+                                        && v.split(',')
+                                            .any(|p| p == "aggregate_credits")
+                                })
+                        })
+                });
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 2002,
+                    "name": "Show",
+                    "credits": {
+                        "cast": [{ "id": 2, "name": "Still Here", "character": "Friend", "order": 0 }],
+                        "crew": [{ "id": 9, "name": "Boss", "job": "Executive Producer", "department": "Production" }]
+                    },
+                    "aggregate_credits": { "cast": aggregate_cast, "crew": [] }
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let media = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Show".to_string(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(2002),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let patch = TmdbAddon
+            .meta_fetch(&media, &guard.0, &Default::default())
+            .await
+            .unwrap()
+            .expect("series patch");
+
+        detail.assert_hits(1);
+        let actors = credited_actors(&patch);
+        assert_eq!(actors.len(), MAX_SERIES_CAST);
+        assert_eq!(
+            actors[..3],
+            [
+                (1, Some("Lead".to_string())),
+                (2, Some("Friend".to_string())),
+                (100, None),
+            ]
+        );
+        assert!(
+            patch
+                .relations
+                .iter()
+                .flatten()
+                .any(|(rel, person)| {
+                    rel.role == Some(db::RelationRole::Producer)
+                        && person
+                            .external_ids
+                            .tmdb
+                            == Some(9)
+                })
+        );
+    }
+
+    /// Without an aggregate cast a series keeps the cast from `credits`.
+    #[test]
+    fn series_credits_fall_back_to_credits() {
+        let credits = sdks::tmdb::Credits {
+            cast: vec![sdks::tmdb::CastMember {
+                id: 2,
+                name: "Still Here".into(),
+                ..Default::default()
+            }],
+            crew: vec![],
+        };
+        for aggregate in [None, Some(sdks::tmdb::AggregateCredits::default())] {
+            let got = series_credits(Some(&credits), aggregate.as_ref()).unwrap();
+            assert_eq!(
+                got.cast
+                    .iter()
+                    .map(|c| c.id)
+                    .collect::<Vec<_>>(),
+                vec![2]
+            );
+        }
+        assert!(series_credits(None, None).is_none());
+    }
+
+    /// An episode is credited with its guest stars from the season answer
+    /// its refresh already reads.
+    #[tokio::test]
+    async fn episodes_get_their_guest_stars() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/tv/2003/season/1");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 1,
+                    "name": "Season 1",
+                    "season_number": 1,
+                    "episodes": [
+                        {
+                            "id": 11, "name": "Pilot", "episode_number": 1, "season_number": 1,
+                            "guest_stars": [
+                                { "id": 7, "name": "Visitor", "character": "Paul", "order": 510 },
+                                { "id": 8, "name": "Neighbour", "character": "Ann", "order": 500 }
+                            ]
+                        },
+                        { "id": 12, "name": "Two", "episode_number": 2, "season_number": 1, "guest_stars": [] }
+                    ]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let series = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Show".to_string(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(2003),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let episode = |idx| db::Media {
+            kind: db::MediaKind::Episode,
+            title: "Episode".to_string(),
+            parent_idx: Some(1),
+            idx: Some(idx),
+            grandparent: Some(std::sync::Arc::new(series.clone())),
+            ..Default::default()
+        };
+
+        let pilot = TmdbAddon
+            .meta_fetch(&episode(1), &guard.0, &Default::default())
+            .await
+            .unwrap()
+            .expect("episode patch");
+        let two = TmdbAddon
+            .meta_fetch(&episode(2), &guard.0, &Default::default())
+            .await
+            .unwrap()
+            .expect("episode patch");
+
+        assert_eq!(
+            credited_actors(&pilot),
+            vec![(8, Some("Ann".to_string())), (7, Some("Paul".to_string()))]
+        );
+        assert!(
+            two.relations
+                .is_none()
+        );
     }
 }

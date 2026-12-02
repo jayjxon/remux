@@ -46,6 +46,8 @@ pub enum WebhookEvent {
     UserDataSaved,
     UserUpdated,
     UserDeleted,
+    /// A task (scheduled, startup or run by hand) finished, with or without an error.
+    TaskCompleted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -477,6 +479,10 @@ pub struct AddonCatalogDto {
     pub tags: Vec<String>,
     /// Deterministic UUID of the catalog collection item for this catalog.
     pub collection_id: Option<Uuid>,
+    /// Whether a manual collection mirroring this catalog (items and order)
+    /// is kept in sync on every library refresh.
+    #[serde(default)]
+    pub collection: bool,
 }
 
 /// Per-catalog settings update — one entry in `POST /addons/{id}/catalogs`.
@@ -490,6 +496,9 @@ pub struct UpdateAddonCatalogRequest {
     pub max_items: Option<i64>,
     /// Tags to assign to all media in this catalog.
     pub tags: Option<Vec<String>>,
+    /// Keep a manual collection in sync with this catalog. `None` keeps the
+    /// current setting.
+    pub collection: Option<bool>,
 }
 
 fn deserialize_optional<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -691,6 +700,13 @@ pub enum SortMediaSourcesMode {
     Compatibility,
     /// Best quality always wins, regardless of whether it needs a transcode.
     Quality,
+    /// Only what decides whether a version plays well is compared: whether it
+    /// suits the device's resolution, whether it is ready to play (a confirmed
+    /// cache hit, or a direct stream with no service behind it), a plausible
+    /// bitrate, and playback cost as in `Best`. Ties keep the addons' order
+    /// (addon priority, then each addon's own order), so an addon that
+    /// already ranks its streams decides between the ones that play alike.
+    AddonOrder,
 }
 
 #[dto]
@@ -780,13 +796,6 @@ pub struct ServerConfiguration {
     /// the best stream in each. Off keeps the order set on the groups page.
     #[default(Some(false))]
     pub stream_groups_auto_sort: Option<bool>,
-    /// Resolve stream add-ons for a single item's detail response even when the
-    /// client did not ask for `MediaSources` in `Fields`. Some clients
-    /// (JellyRock, Infuse, SenPlayer) read the version list straight off the
-    /// item and otherwise get the two listing stubs instead of real sources.
-    /// Resolving costs an addon round trip per item, so this is off by default.
-    #[default(Some(false))]
-    pub resolve_streams_on_item_detail: Option<bool>,
     /// Enable submitting probe data to remuxdb (default true).
     #[default(Some(true))]
     pub remuxdb_enabled: Option<bool>,
@@ -817,8 +826,9 @@ pub struct ServerConfiguration {
     /// (default — Direct Play and Direct Stream count equally, so quality
     /// picks the winner between them; a real transcode still ranks below
     /// both), `Compatibility` (never prefer any transcode-needing version,
-    /// and never prefer a remux over a true direct play), or `Quality` (best
-    /// quality always wins, regardless of transcode cost).
+    /// and never prefer a remux over a true direct play), `Quality` (best
+    /// quality always wins, regardless of transcode cost), or `AddonOrder`
+    /// (device fit, readiness and cost only; otherwise the addons' order).
     #[default(Some(SortMediaSourcesMode::Best))]
     pub sort_media_sources: Option<SortMediaSourcesMode>,
     /// Append the playback decision ("Direct Play" / "Direct Stream" /
@@ -2987,10 +2997,10 @@ impl MediaSourceInfo {
     ///
     /// Audio precedence when `play_default_audio_track` is true:
     ///   client-requested → remembered → original-language (from TMDB metadata) →
-    ///   container embedded default.
+    ///   container embedded default → first audio track.
     /// Audio precedence when `play_default_audio_track` is false:
     ///   client-requested → remembered → audio_language_preference →
-    ///   container embedded default.
+    ///   container embedded default → first audio track.
     /// Subtitle precedence (independent of `play_default_audio_track`):
     ///   client-requested → remembered → subtitle_language_preference →
     ///   server metadata-language fallback → container embedded default → subtitle mode.
@@ -3216,16 +3226,25 @@ impl MediaSourceInfo {
             }
         }
 
-        // --- container default as last fallback ---
-        // Only a stream actually flagged `default` in the container counts; if
-        // neither a preference nor the server language matched and nothing is
-        // flagged, there is no default (None).
+        // --- container default, then the first audio track ---
+        // A stream flagged `default` in the container comes first. Without
+        // one (MPEG-TS, so every live channel, never flags a track), the
+        // first audio track is the default, as in Jellyfin's
+        // `MediaStreamSelector.GetDefaultAudioStreamIndex`: clients such as
+        // Moonfin on Roku otherwise guess a track and can play silence. A
+        // filename guess gets no default: its tracks are not the file's.
         if self
             .default_audio_stream_index
             .is_none()
         {
             if let Some(s) = self.default_audio_stream() {
                 self.default_audio_stream_index = Some(s.index);
+            } else if !self.is_filename_guess() {
+                self.default_audio_stream_index = self
+                    .media_streams
+                    .iter()
+                    .find(|s| matches!(s.type_, MediaStreamType::Audio))
+                    .map(|s| s.index);
             }
         }
         // A subtitle choice already made, "off" included, is not second-guessed.
@@ -3862,14 +3881,15 @@ pub struct UserPolicy {
 
 impl UserPolicy {
     /// Whether this policy hides any content from the user: filter rules, a
-    /// parental rating limit, or blocked/allowed tags. `CollectionId` rules
-    /// only hide collection rows, not content, so they don't count.
+    /// parental rating limit, or blocked/allowed tags. `CollectionId` and
+    /// `CollectionTag` rules only hide collection rows, not content, so they
+    /// don't count.
     pub fn restricts_content(&self) -> bool {
         self.filter_rules
             .iter()
             .flat_map(|f| &f.groups)
             .flat_map(|g| &g.rules)
-            .any(|r| !matches!(r, FilterRule::CollectionId { .. }))
+            .any(|r| !r.is_collection_visibility())
             || self
                 .max_parental_rating
                 .is_some()
@@ -4466,6 +4486,14 @@ pub enum FilterRule {
         op: SetOp,
         ids: Vec<Uuid>,
     },
+    /// Matches collections that have (or don't have) any of the given tags.
+    /// In a user policy, like `CollectionId`, it shows or hides collection
+    /// rows by tag and never filters their content.
+    CollectionTag {
+        #[serde(default)]
+        op: SetOp,
+        values: Vec<String>,
+    },
     /// Matches items the requesting user has (or has not) marked as a favourite.
     Favorite {
         value: bool,
@@ -4503,6 +4531,17 @@ pub enum FilterMatchMode {
     #[default]
     All,
     Any,
+}
+
+impl FilterRule {
+    /// Whether, in a user policy, this rule decides which collection rows the
+    /// user sees rather than which content.
+    pub fn is_collection_visibility(&self) -> bool {
+        matches!(
+            self,
+            FilterRule::CollectionId { .. } | FilterRule::CollectionTag { .. }
+        )
+    }
 }
 
 impl CollectionFilter {
@@ -4750,6 +4789,17 @@ pub enum CollectionPosterLayout {
 )]
 pub struct HexColor(String);
 
+/// A collection's Primary image from before it had an image config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionCover {
+    /// An uploaded or provider cover. Saving an image config keeps it as
+    /// the configurator's source image.
+    Uploaded,
+    /// A GIF, served as-is to keep its animation, so it gets no image config.
+    Gif,
+}
+
 /// Stored in `media.collection_image_config` (JSON).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct CollectionImageConfig {
@@ -4775,6 +4825,8 @@ pub struct RemuxInfo {
     pub collection_default_sort: Option<Vec<ItemSortBy>>,
     pub collection_default_sort_order: Option<Vec<SortOrder>>,
     pub image_config: Option<CollectionImageConfig>,
+    /// Set when a collection without an image config already has a cover.
+    pub collection_cover: Option<CollectionCover>,
     /// Stored display order (`DisplayOrder` sort); `None` sorts last.
     pub sort_order: Option<i64>,
     /// Whether the requesting user has this item on their watchlist.
@@ -9158,6 +9210,29 @@ mod tests {
         }
     }
 
+    /// The dashboard's select uses the `Display` value and the server stores
+    /// the serde one; both must name the same variant.
+    #[test]
+    fn sort_media_sources_mode_round_trips() {
+        for (variant, expected) in [
+            (SortMediaSourcesMode::Disabled, "Disabled"),
+            (SortMediaSourcesMode::Best, "Best"),
+            (SortMediaSourcesMode::Compatibility, "Compatibility"),
+            (SortMediaSourcesMode::Quality, "Quality"),
+            (SortMediaSourcesMode::AddonOrder, "AddonOrder"),
+        ] {
+            assert_eq!(variant.to_string(), expected);
+            let parsed: SortMediaSourcesMode = expected
+                .parse()
+                .unwrap();
+            assert_eq!(parsed, variant);
+            let json = serde_json::to_string(&variant).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let back: SortMediaSourcesMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, variant);
+        }
+    }
+
     #[test]
     fn search_hints_query_accepts_pascal_and_camel_case_search_term() {
         for query in ["SearchTerm=Naruto", "searchTerm=Naruto"] {
@@ -9534,14 +9609,53 @@ mod tests {
         assert_eq!(back, cfg);
     }
 
-    /// No prefs, no server language, nothing flagged → no default stream
-    /// indexes (None).
+    /// No prefs, no server language, nothing flagged → the first audio track
+    /// is the default, as in Jellyfin, and no subtitle is.
     #[test]
     fn resolve_no_container_default_when_nothing_flagged() {
         let mut src = source_with_subs();
         src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
-        assert_eq!(src.default_audio_stream_index, None);
+        assert_eq!(src.default_audio_stream_index, Some(1));
         assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    /// A live MPEG-TS channel flags no track. Its audio is still the default,
+    /// or some clients (Moonfin on Roku) play it silent.
+    #[test]
+    fn resolve_an_unflagged_live_channel_defaults_to_its_audio() {
+        let mut src = MediaSourceInfo {
+            media_streams: vec![
+                MediaStream {
+                    type_: MediaStreamType::Video,
+                    index: 0,
+                    ..Default::default()
+                },
+                MediaStream {
+                    type_: MediaStreamType::Audio,
+                    index: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
+        assert_eq!(src.default_audio_stream_index, Some(1));
+        assert!(
+            !src.media_streams[1].is_default,
+            "the container's flag is left as it is"
+        );
+    }
+
+    /// A filename guess's tracks are not the file's, so they get no default.
+    #[test]
+    fn resolve_a_filename_guess_gets_no_default_audio() {
+        let mut src = source_with_subs();
+        src.remux = Some(MediaSourceRemuxInfo {
+            source: Some(ProbeOrigin::FilenameGuess),
+            ..Default::default()
+        });
+        src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
+        assert_eq!(src.default_audio_stream_index, None);
     }
 
     /// A flagged stream is the container default.
@@ -9550,7 +9664,7 @@ mod tests {
         let mut src = source_with_subs();
         src.media_streams[3].is_default = true; // eng sub (index 4) flagged
         src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
-        assert_eq!(src.default_audio_stream_index, None); // audio unflagged
+        assert_eq!(src.default_audio_stream_index, Some(1)); // audio unflagged: first
         assert_eq!(src.default_subtitle_stream_index, Some(4));
     }
 
@@ -9669,7 +9783,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(src2.default_audio_stream_index, None);
+        assert_eq!(src2.default_audio_stream_index, Some(1));
         assert_eq!(src2.default_subtitle_stream_index, None);
     }
 
@@ -9731,8 +9845,12 @@ mod tests {
         // The index belongs to another release: it must not pick an
         // unrelated language here.
         let mut src = source_with_subs();
-        resolve_with(&mut src, &user_cfg(), Some(1), &languages(Some("de"), None));
-        assert_eq!(src.default_audio_stream_index, None);
+        resolve_with(&mut src, &user_cfg(), Some(2), &languages(Some("de"), None));
+        assert_eq!(
+            src.default_audio_stream_index,
+            Some(1),
+            "the first track, not the other release's index"
+        );
         let mut cfg = user_cfg();
         cfg.play_default_audio_track = false;
         cfg.audio_language_preference = Some("eng".to_string());
@@ -9798,7 +9916,7 @@ mod tests {
             None,
             &languages(Some("fr"), Some(RememberedSubtitle::Language("fr".into()))),
         );
-        assert_eq!(src.default_audio_stream_index, None);
+        assert_eq!(src.default_audio_stream_index, Some(1));
         assert_eq!(src.default_subtitle_stream_index, None);
     }
 

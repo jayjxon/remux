@@ -14,6 +14,7 @@ pub mod probe;
 pub mod stremio;
 pub mod tmdb;
 pub mod torznab;
+pub mod trakt;
 pub mod ytdlp;
 
 use anyhow::{Result, anyhow};
@@ -100,6 +101,8 @@ pub struct ResolvedCatalog {
     pub enabled: bool,
     pub max_items: Option<i64>,
     pub tags: Vec<String>,
+    /// Keep a manual collection in sync with this catalog.
+    pub collection: bool,
 }
 
 /// Whether a catalog stream ran to a genuine end. A source flips it to
@@ -749,6 +752,44 @@ fn child_refresh_force(
     }
 }
 
+/// Merges remote results from several addons (each in its own order, in
+/// priority order) into one list: stored titles get their row's id, and a
+/// title more than one addon returned is kept once, the higher-priority copy
+/// at the best rank any addon gave it.
+async fn merge_remote_results(
+    ctx: &AppContext,
+    per_addon: Vec<Vec<db::Media>>,
+) -> Vec<db::Media> {
+    let (mut results, ranks) = interleaved_ranks(per_addon);
+    // Adopt before deduping: two addons' copies of a stored item end up
+    // with the same id even when they carry different external ids.
+    db::Media::adopt_existing_rows(&ctx.db, &mut results).await;
+    let earliest = |kept: &mut usize, dropped: usize| *kept = (*kept).min(dropped);
+    let mut ranked = db::Media::dedupe_by_title_year_with(
+        db::Media::dedupe_by_identity_with(
+            results
+                .into_iter()
+                .zip(ranks)
+                .collect(),
+            earliest,
+        ),
+        earliest,
+    );
+    ranked.sort_by_key(|(_, rank)| *rank);
+    ranked
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect()
+}
+
+/// Holds remote stubs for an hour, so opening one imports it.
+pub(crate) fn stash_remote_stubs(ctx: &AppContext, stubs: &[db::Media]) {
+    for m in stubs {
+        ctx.store
+            .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
+    }
+}
+
 /// Flattens the addons' search answers in priority order, with each result's
 /// rank in a round robin over the addons: every addon's first result, then
 /// every addon's second, and so on. Appended one addon after another, a lower
@@ -941,12 +982,14 @@ pub trait AddonKind: Send + Sync {
 
 #[async_trait]
 pub trait IndexAddon: Send + Sync {
+    /// Rescans the addon's files. Reports `Changed` when a file was added or
+    /// removed.
     async fn refresh_index(
         &self,
         ctx: &AppContext,
         addon: &Addon,
         progress: ProgressReporter,
-    ) -> Result<()>;
+    ) -> Result<crate::tasks::LibraryChange>;
     async fn purge_index(&self, ctx: &AppContext, addon: &Addon) -> Result<()>;
 
     /// Best-available estimate of how many items this addon's index holds —
@@ -1082,6 +1125,19 @@ pub trait SearchAddon: Send + Sync {
         _language: &remux_sdks::remux::MetadataLanguage,
     ) -> std::collections::HashMap<Uuid, String> {
         std::collections::HashMap::new()
+    }
+
+    /// Titles `person` is credited on, as remote stubs like `search` returns,
+    /// with their titles in `language` where they differ (like
+    /// `search_titles_in`). Only asked when the person's own page lists
+    /// their titles.
+    async fn person_credits(
+        &self,
+        _person: &db::Media,
+        _ctx: &AppContext,
+        _language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> Result<(Vec<db::Media>, std::collections::HashMap<Uuid, String>)> {
+        Ok(Default::default())
     }
 }
 
@@ -1272,6 +1328,7 @@ impl AddonRuntime {
                                 .clone()
                         })
                         .unwrap_or_default(),
+                    collection: state.is_some_and(|s| s.collection),
                     provider_catalog_id: info.provider_catalog_id,
                     name: info.name,
                     media_kind: info.media_kind,
@@ -2136,14 +2193,16 @@ impl AddonService {
     /// splitting the range evenly — an addon that's disabled or has nothing to
     /// do no longer eats an equal share of the bar regardless of its actual
     /// size. Returns the real total item count indexed, for the caller to use
-    /// as the base offset for the next phase.
+    /// as the base offset for the next phase, and whether any index changed (a
+    /// failed scan counts as changed, since it may have written part of one).
     pub async fn refresh_indexes(
         &self,
         ctx: &AppContext,
         item_progress: &ItemProgress,
         base: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, crate::tasks::LibraryChange)> {
         let addons = self.indexable_addons();
+        let mut change = crate::tasks::LibraryChange::Unchanged;
         info!(addons = addons.len(), "starting index refresh");
         let start = std::time::Instant::now();
         let mut offset = base;
@@ -2156,11 +2215,15 @@ impl AddonService {
                 .await
                 .unwrap_or(Self::INDEX_ESTIMATE_FALLBACK);
             let sub = item_progress.child(offset, estimate);
-            if let Err(e) = index
+            match index
                 .refresh_index(ctx, &runtime.row, sub.clone())
                 .await
             {
-                warn!(addon = %runtime.row.name, error = %e, "refresh_index failed");
+                Ok(addon_change) => change |= addon_change,
+                Err(e) => {
+                    change = crate::tasks::LibraryChange::Changed;
+                    warn!(addon = %runtime.row.name, error = %e, "refresh_index failed");
+                }
             }
             // Always finish this addon's own slice, whether it succeeded or
             // failed — otherwise a failure can leave the bar sitting at this
@@ -2173,8 +2236,8 @@ impl AddonService {
             item_progress.adjust_total(actual as i64 - estimate as i64);
             offset += actual;
         }
-        info!(addons = addons.len(), elapsed = ?start.elapsed(), items = offset - base, "index refresh complete");
-        Ok(offset - base)
+        info!(addons = addons.len(), elapsed = ?start.elapsed(), items = offset - base, ?change, "index refresh complete");
+        Ok((offset - base, change))
     }
 
     pub fn get_catalog(&self, id: Uuid) -> Option<Arc<dyn CatalogAddon>> {
@@ -3251,27 +3314,9 @@ impl AddonService {
         user_id: Option<Uuid>,
         language: Option<&remux_sdks::remux::MetadataLanguage>,
     ) -> Result<(Vec<db::Media>, HashMap<Uuid, String>)> {
-        let override_ids = match user_id {
-            Some(uid) => addon::user_addon_override(&ctx.db, uid)
-                .await
-                .unwrap_or(None),
-            None => None,
-        };
-        let addons: Vec<AddonRuntime> = self
-            .inner
-            .load()
-            .iter()
-            .filter(|r| {
-                r.supports_type(kind)
-                    && r.row
-                        .resources
-                        .contains(&ResourceType::Search)
-                    && r.search
-                        .is_some()
-                    && user_scoped(r, override_ids.as_deref())
-            })
-            .cloned()
-            .collect();
+        let addons = self
+            .search_addons(kind, ctx, user_id)
+            .await;
 
         // Ask every eligible addon concurrently and merge, so an empty answer
         // (Stremio addons always answer) can't hide the others' results.
@@ -3337,40 +3382,130 @@ impl AddonService {
                 results
             })
             .collect();
-        let (mut results, ranks) = interleaved_ranks(per_addon);
-        // Adopt before deduping: two addons' copies of a stored item end up
-        // with the same id even when they carry different external ids.
-        db::Media::adopt_existing_rows(&ctx.db, &mut results).await;
         // Dedupe before truncating, so duplicates don't eat into the limit.
-        // Results stay in priority order so the higher-priority copy is the
-        // one kept, at the best rank any addon gave it.
-        let earliest = |kept: &mut usize, dropped: usize| *kept = (*kept).min(dropped);
-        let mut ranked = db::Media::dedupe_by_title_year_with(
-            db::Media::dedupe_by_identity_with(
-                results
-                    .into_iter()
-                    .zip(ranks)
-                    .collect(),
-                earliest,
-            ),
-            earliest,
-        );
-        ranked.sort_by_key(|(_, rank)| *rank);
-        let mut merged: Vec<db::Media> = ranked
-            .into_iter()
-            .map(|(m, _)| m)
-            .collect();
+        let mut merged = merge_remote_results(ctx, per_addon).await;
         merged.truncate(limit);
-        for m in &merged {
-            ctx.store
-                .save(m.id.to_string(), m.clone(), Duration::from_secs(3600));
-        }
+        stash_remote_stubs(ctx, &merged);
         translated.retain(|id, _| {
             merged
                 .iter()
                 .any(|m| m.id == *id)
         });
         Ok((merged, translated))
+    }
+
+    /// The search-capable addons for `kind` that `user_id` may use, in
+    /// priority order.
+    async fn search_addons(
+        &self,
+        kind: &db::MediaKind,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+    ) -> Vec<AddonRuntime> {
+        let override_ids = match user_id {
+            Some(uid) => addon::user_addon_override(&ctx.db, uid)
+                .await
+                .unwrap_or(None),
+            None => None,
+        };
+        self.inner
+            .load()
+            .iter()
+            .filter(|r| {
+                r.supports_type(kind)
+                    && r.row
+                        .resources
+                        .contains(&ResourceType::Search)
+                    && r.search
+                        .is_some()
+                    && user_scoped(r, override_ids.as_deref())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The titles `person` is credited on that aren't stored yet, as remote
+    /// stubs. The caller stashes the ones it lists (`stash_remote_stubs`), so
+    /// opening one imports it, the same as a remote search result.
+    /// Also returns their titles in `language` where they differ. Asks the
+    /// person addons the user may search with; nothing is fetched for anyone
+    /// who isn't opening a person page.
+    pub async fn person_credits(
+        &self,
+        person: &db::Media,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+        language: Option<&remux_sdks::remux::MetadataLanguage>,
+    ) -> (Vec<db::Media>, HashMap<Uuid, String>) {
+        let addons = self
+            .search_addons(&db::MediaKind::Person, ctx, user_id)
+            .await;
+        if addons.is_empty() {
+            return Default::default();
+        }
+        let timeout = db::Settings::get_config_or_default(&ctx.db)
+            .await
+            .addon_fetch_timeout();
+        let per_addon = futures::future::join_all(
+            addons
+                .iter()
+                .filter_map(|r| {
+                    r.search
+                        .as_ref()
+                        .map(|s| (r, s))
+                })
+                .map(|(r, search)| async move {
+                    match tokio::time::timeout(
+                        timeout,
+                        search.person_credits(person, ctx, language),
+                    )
+                    .await
+                    {
+                        Ok(Ok(credits)) => credits,
+                        Ok(Err(e)) => {
+                            warn!(addon = %r.row.name, error = %e, "person credits error");
+                            Default::default()
+                        }
+                        Err(_) => {
+                            warn!(addon = %r.row.name, "person credits timed out");
+                            Default::default()
+                        }
+                    }
+                }),
+        )
+        .await;
+        let mut translated: HashMap<Uuid, String> = HashMap::new();
+        let per_addon: Vec<Vec<db::Media>> = per_addon
+            .into_iter()
+            .map(|(credits, titles)| {
+                for (id, title) in titles {
+                    translated
+                        .entry(id)
+                        .or_insert(title);
+                }
+                credits
+            })
+            .collect();
+        let mut credits = merge_remote_results(ctx, per_addon).await;
+        // A stored title is already listed from the library.
+        let ids: Vec<Uuid> = credits
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let stored: std::collections::HashSet<Uuid> =
+            db::Media::get_by_ids(&ctx.db, &ids)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+        credits.retain(|m| !stored.contains(&m.id));
+        translated.retain(|id, _| {
+            credits
+                .iter()
+                .any(|m| m.id == *id)
+        });
+        (credits, translated)
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
