@@ -1963,6 +1963,9 @@ pub async fn audio_universal(
                     .user
                     .id,
             ),
+            // Never hold PlaybackInfo for a refresh whose previous list is
+            // still stored.
+            true,
         )
         .await
         .inspect_err(|e| error!("refresh_streams failed: {e:#}"));
