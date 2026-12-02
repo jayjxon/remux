@@ -8,6 +8,8 @@
 use crate::Endpoint;
 use serde::{Deserialize, Serialize};
 
+pub mod changes;
+pub use changes::*;
 pub mod movie;
 pub use movie::*;
 pub mod series;
@@ -517,6 +519,65 @@ impl Endpoint for PersonDetailsEndpoint {
 
     fn path(&self) -> String {
         format!("person/{}", self.person_id)
+    }
+}
+
+/// Whether a person credit is a movie or a TV show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CreditMediaType {
+    Movie,
+    Tv,
+    #[serde(other)]
+    Other,
+}
+
+/// One title in a person's `combined_credits`, as cast or crew. Movies carry
+/// `title`/`release_date`, TV shows `name`/`first_air_date`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PersonCredit {
+    pub id: i64,
+    pub media_type: CreditMediaType,
+    pub title: Option<String>,
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
+    pub release_date: Option<chrono::NaiveDate>,
+    #[serde(default, deserialize_with = "crate::deserialize_option_naive_date")]
+    pub first_air_date: Option<chrono::NaiveDate>,
+    pub poster_path: Option<String>,
+    pub popularity: Option<f64>,
+    #[serde(default)]
+    pub genre_ids: Vec<i64>,
+    #[serde(default)]
+    pub adult: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PersonCombinedCredits {
+    #[serde(default)]
+    pub cast: Vec<PersonCredit>,
+    #[serde(default)]
+    pub crew: Vec<PersonCredit>,
+}
+
+/// `GET /person/{person_id}/combined_credits`, titles in `language` when set.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Serialize)]
+pub struct PersonCombinedCreditsEndpoint {
+    #[serde(skip)]
+    pub person_id: i64,
+    pub language: Option<String>,
+}
+
+impl Endpoint for PersonCombinedCreditsEndpoint {
+    type Output = PersonCombinedCredits;
+
+    fn path(&self) -> String {
+        format!("person/{}/combined_credits", self.person_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self
     }
 }
 
