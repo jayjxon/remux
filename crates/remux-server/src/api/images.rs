@@ -5,7 +5,7 @@ use axum::{
     response::IntoResponse,
 };
 use axum_extra::extract::Query;
-use remux_macros::{delete, get, post};
+use remux_macros::{delete, get, post, query};
 use serde::Deserialize;
 use tracing::warn;
 use uuid::Uuid;
@@ -181,6 +181,34 @@ async fn items_images_inner(
                 media
             };
             let is_collection = matches!(media.kind, db::MediaKind::Collection);
+            // A generated cover older than the collection's last change
+            // (members added or removed) is dropped and redrawn below.
+            let media = if is_collection
+                && matches!(image_type, api::ImageType::Primary | api::ImageType::Thumb)
+                && ImageService::drop_stale_generated_cover(
+                    &state
+                        .ctx
+                        .config
+                        .data_dir,
+                    &media,
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                db::Media::get_by_id(
+                    &state
+                        .ctx
+                        .db,
+                    &id,
+                )
+                .await?
+                .unwrap_or(media)
+            } else {
+                media
+            };
             // Thumb falls back to a synthesized Backdrop+Logo composite
             // (below) when a Backdrop exists; only falls back to Primary
             // outright when there's no Backdrop to synthesize from either.
@@ -700,24 +728,101 @@ async fn upload_item_image_inner(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Remux extension: the metadata language an uploaded or deleted image is
+/// for. Without it, or in the server language, the change is to the image
+/// every reader sees.
+#[query]
+#[derive(Debug)]
+pub struct ImageLanguageQuery {
+    remux_metadata_language: Option<sdks::remux::MetadataLanguage>,
+}
+
+/// The non-default language `q` targets. Only Primary images are stored per
+/// language.
+async fn image_language(
+    state: &AppState,
+    session: &auth::AdminSession,
+    kind: ImageKind,
+    q: ImageLanguageQuery,
+) -> Result<Option<sdks::remux::MetadataLanguage>> {
+    let Some(requested) = q.remux_metadata_language else {
+        return Ok(None);
+    };
+    let language = session
+        .editing_language(
+            &state
+                .ctx
+                .db,
+            Some(requested),
+        )
+        .await;
+    if language.is_some() && kind != ImageKind::Primary {
+        return None.context_bad_request("only Primary images can be set per language");
+    }
+    Ok(language)
+}
+
+async fn upload_item_image_for(
+    state: AppState,
+    session: auth::AdminSession,
+    id: Uuid,
+    kind: ImageKind,
+    q: ImageLanguageQuery,
+    image: api::image::JellyfinImage,
+) -> Result<axum::response::Response> {
+    let Some(language) = image_language(&state, &session, kind, q).await? else {
+        return Ok(upload_item_image_inner(state, id, kind, image)
+            .await?
+            .into_response());
+    };
+    db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &id,
+    )
+    .await?
+    .context_not_found("item not found")?;
+    ImageService::save_translated_image(
+        &state
+            .ctx
+            .config
+            .data_dir,
+        id,
+        kind,
+        &language,
+        &image.bytes,
+        &state
+            .ctx
+            .db,
+    )
+    .await
+    .context_internal("failed to save image")?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 #[post("/items/{id}/images/{image_type}")]
 pub async fn upload_item_image(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AdminSession,
     Path((id, image_type)): Path<(Uuid, String)>,
+    Query(q): Query<ImageLanguageQuery>,
     image: api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
-    upload_item_image_inner(state, id, parse_image_kind(&image_type), image).await
+    upload_item_image_for(state, session, id, parse_image_kind(&image_type), q, image)
+        .await
 }
 
 #[post("/items/{id}/images/{image_type}/{index}")]
 pub async fn upload_item_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AdminSession,
     Path((id, image_type, _index)): Path<(Uuid, String, usize)>,
+    Query(q): Query<ImageLanguageQuery>,
     image: api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
-    upload_item_image_inner(state, id, parse_image_kind(&image_type), image).await
+    upload_item_image_for(state, session, id, parse_image_kind(&image_type), q, image)
+        .await
 }
 
 // --- DELETE ---
@@ -778,22 +883,53 @@ async fn delete_item_image_inner(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn delete_item_image_for(
+    state: AppState,
+    session: auth::AdminSession,
+    id: Uuid,
+    kind: ImageKind,
+    q: ImageLanguageQuery,
+) -> Result<axum::response::Response> {
+    let Some(language) = image_language(&state, &session, kind, q).await? else {
+        return Ok(delete_item_image_inner(state, id, kind)
+            .await?
+            .into_response());
+    };
+    ImageService::delete_translated_image(
+        &state
+            .ctx
+            .config
+            .data_dir,
+        id,
+        kind,
+        &language,
+        &state
+            .ctx
+            .db,
+    )
+    .await
+    .context_internal("failed to delete image")?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 #[delete("/items/{id}/images/{image_type}")]
 pub async fn delete_item_image(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AdminSession,
     Path((id, image_type)): Path<(Uuid, String)>,
+    Query(q): Query<ImageLanguageQuery>,
 ) -> Result<impl IntoResponse> {
-    delete_item_image_inner(state, id, parse_image_kind(&image_type)).await
+    delete_item_image_for(state, session, id, parse_image_kind(&image_type), q).await
 }
 
 #[delete("/items/{id}/images/{image_type}/{index}")]
 pub async fn delete_item_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AdminSession,
     Path((id, image_type, _index)): Path<(Uuid, String, usize)>,
+    Query(q): Query<ImageLanguageQuery>,
 ) -> Result<impl IntoResponse> {
-    delete_item_image_inner(state, id, parse_image_kind(&image_type)).await
+    delete_item_image_for(state, session, id, parse_image_kind(&image_type), q).await
 }
 
 #[derive(Deserialize)]
@@ -1398,5 +1534,492 @@ mod tests {
             );
             assert_eq!(image_content_type(declared, PAGE.as_bytes()), None);
         }
+    }
+
+    /// `?RemuxMetadataLanguage=` uploads and deletes a Primary image for that
+    /// language's readers, without touching the one everyone else sees.
+    #[tokio::test]
+    async fn admin_sets_a_poster_per_language() {
+        let (server, guard, admin_token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let admin = auth_header_with_token(&admin_token);
+        let mut movie = db::Media {
+            title: "Movie".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: Some(
+                    db::NonEmptyString::try_new("tt0000002".to_string()).unwrap(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        db::MediaImage::save(
+            &ctx.db,
+            movie.id,
+            db::ImageKind::Primary,
+            "/poster.png",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let es = "es"
+            .parse()
+            .unwrap();
+        let spanish = || async {
+            db::MediaImage::get_translated(
+                &ctx.db,
+                &[movie.id],
+                &es,
+                db::ImageKind::Primary,
+            )
+            .await
+            .unwrap()
+            .remove(&movie.id)
+        };
+        let auth = HeaderValue::from_str(&admin).unwrap();
+
+        server
+            .post(&format!(
+                "/items/{}/images/primary?RemuxMetadataLanguage=es",
+                movie.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .text("aGVsbG8=")
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        let uploaded = spanish()
+            .await
+            .expect("the Spanish poster is stored");
+        assert!(
+            std::path::Path::new(&uploaded.path).exists(),
+            "{}",
+            uploaded.path
+        );
+        let default = || async {
+            db::MediaImage::get_for_media(&ctx.db, &movie.id)
+                .await
+                .unwrap()
+                .get(db::ImageKind::Primary)
+                .map(|i| {
+                    i.path
+                        .clone()
+                })
+        };
+        assert_eq!(
+            default()
+                .await
+                .as_deref(),
+            Some("/poster.png")
+        );
+
+        server
+            .post(&format!(
+                "/items/{}/images/backdrop?RemuxMetadataLanguage=es",
+                movie.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .text("aGVsbG8=")
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+
+        server
+            .delete(&format!(
+                "/items/{}/images/primary?RemuxMetadataLanguage=es",
+                movie.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert!(
+            spanish()
+                .await
+                .is_none()
+        );
+        assert!(!std::path::Path::new(&uploaded.path).exists());
+        assert_eq!(
+            default()
+                .await
+                .as_deref(),
+            Some("/poster.png")
+        );
+    }
+
+    /// A request served from an existing generated cover file draws
+    /// nothing: not for an overlay that doesn't show the name, and not again
+    /// for a language cover that is missing.
+    #[tokio::test]
+    async fn cached_collection_cover_is_not_drawn_again() {
+        use remux_sdks::remux::{
+            CollectionImageConfig, CollectionOverlay, CollectionPosterLayout,
+        };
+        let (server, guard, _) = authenticated_server().await;
+        let ctx = &guard.0;
+        let upstream = httpmock::MockServer::start();
+        let mut png = Vec::new();
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let es = "es"
+            .parse()
+            .unwrap();
+        for (path, text) in [("/fixed.png", Some("Movies")), ("/named.png", None)] {
+            let backdrop = upstream.mock(|when, then| {
+                when.path(path);
+                then.status(200)
+                    .body(&png);
+            });
+            let mut collection = db::Media {
+                title: "Comedy".into(),
+                kind: db::MediaKind::Collection,
+                collection_image_config: Some(CollectionImageConfig {
+                    overlay: CollectionOverlay::Text {
+                        text: text.map(Into::into),
+                        font_size: None,
+                        font_family: None,
+                        font_weight: None,
+                    },
+                    layout: CollectionPosterLayout::None,
+                    background_color: None,
+                }),
+                ..Default::default()
+            };
+            collection
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            db::MediaImage::save(
+                &ctx.db,
+                collection.id,
+                db::ImageKind::Backdrop,
+                &upstream.url(path),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            db::MediaTranslation::set_manual(
+                &ctx.db,
+                collection.id,
+                &es,
+                Some("Comedia"),
+                None,
+            )
+            .await
+            .unwrap();
+            server
+                .get(&format!("/items/{}/images/primary", collection.id))
+                .await
+                .assert_status_ok();
+            backdrop.assert_hits(1);
+            // With no Primary rows left, Primary and Thumb requests fall
+            // back to the cover file on disk.
+            sqlx::query(
+                "DELETE FROM media_images WHERE media_id = ? AND image_type = 'primary'",
+            )
+            .bind(collection.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+            for kind in ["primary", "thumb", "primary"] {
+                server
+                    .get(&format!("/items/{}/images/{kind}", collection.id))
+                    .await
+                    .assert_status_ok();
+            }
+            backdrop.assert_hits(1);
+            assert!(
+                db::MediaImage::get_translated(
+                    &ctx.db,
+                    &[collection.id],
+                    &es,
+                    db::ImageKind::Primary,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+            );
+            let _ = std::fs::remove_dir_all(
+                crate::services::image::ImageService::image_dir(
+                    &ctx.config
+                        .data_dir,
+                    collection.id,
+                ),
+            );
+        }
+    }
+
+    /// A generated collection cover that shows the collection's name is also
+    /// drawn with each translated title, for that language's readers. A
+    /// changed title redraws it; an admin's upload for a language is kept.
+    #[tokio::test]
+    async fn generated_collection_cover_shows_translated_titles() {
+        use remux_sdks::remux::{
+            CollectionImageConfig, CollectionOverlay, CollectionPosterLayout,
+        };
+        let (server, guard, admin_token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth =
+            HeaderValue::from_str(&auth_header_with_token(&admin_token)).unwrap();
+        let mut collection = db::Media {
+            title: "Comedy".into(),
+            kind: db::MediaKind::Collection,
+            collection_image_config: Some(CollectionImageConfig {
+                overlay: CollectionOverlay::Text {
+                    text: None,
+                    font_size: None,
+                    font_family: None,
+                    font_weight: None,
+                },
+                layout: CollectionPosterLayout::None,
+                background_color: None,
+            }),
+            ..Default::default()
+        };
+        collection
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let es = "es"
+            .parse()
+            .unwrap();
+        db::MediaTranslation::set_manual(
+            &ctx.db,
+            collection.id,
+            &es,
+            Some("Comedia"),
+            None,
+        )
+        .await
+        .unwrap();
+        let spanish = || async {
+            db::MediaImage::get_translated(
+                &ctx.db,
+                &[collection.id],
+                &es,
+                db::ImageKind::Primary,
+            )
+            .await
+            .unwrap()
+            .remove(&collection.id)
+        };
+        let cover = || async {
+            server
+                .get(&format!("/items/{}/images/primary", collection.id))
+                .await
+                .assert_status_ok();
+        };
+
+        cover().await;
+        let generated = spanish()
+            .await
+            .expect("a Spanish cover is generated");
+        assert!(
+            generated
+                .path
+                .contains(".generated."),
+            "{}",
+            generated.path
+        );
+        let default = db::MediaImage::get_for_media(&ctx.db, &collection.id)
+            .await
+            .unwrap()
+            .get(db::ImageKind::Primary)
+            .cloned()
+            .unwrap();
+        let first = std::fs::read(&generated.path).unwrap();
+        assert_ne!(first, std::fs::read(&default.path).unwrap());
+
+        // Editing the Spanish title redraws only the Spanish cover.
+        server
+            .post(&format!(
+                "/items/{}?RemuxMetadataLanguage=es",
+                collection.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .json(&json!({ "Name": "Comedias" }))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        let redrawn = spanish()
+            .await
+            .expect("the Spanish cover is generated again");
+        assert_ne!(redrawn.id, generated.id);
+        assert_ne!(std::fs::read(&redrawn.path).unwrap(), first);
+        assert_eq!(
+            db::MediaImage::get_for_media(&ctx.db, &collection.id)
+                .await
+                .unwrap()
+                .get(db::ImageKind::Primary)
+                .map(|i| i.id),
+            Some(default.id),
+            "the default cover is kept"
+        );
+
+        // An admin's Spanish upload survives regenerating the cover.
+        server
+            .post(&format!(
+                "/items/{}/images/primary?RemuxMetadataLanguage=es",
+                collection.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .text("aGVsbG8=")
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        let uploaded = spanish()
+            .await
+            .unwrap();
+        assert!(
+            !uploaded
+                .path
+                .contains(".generated.")
+        );
+        server
+            .post(&format!(
+                "/remux/collections/{}/image/regenerate",
+                collection.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .await
+            .assert_status_success();
+        cover().await;
+        assert_eq!(
+            spanish()
+                .await
+                .map(|i| i.path),
+            Some(uploaded.path)
+        );
+        let _ =
+            std::fs::remove_dir_all(crate::services::image::ImageService::image_dir(
+                &ctx.config
+                    .data_dir,
+                collection.id,
+            ));
+    }
+
+    /// The plain fallback cover of a collection with no image config: a
+    /// title added later gets its language's cover, a retitle redraws only
+    /// that language's, and an admin's upload for a language is kept.
+    #[tokio::test]
+    async fn fallback_cover_follows_translated_titles_without_config() {
+        let (server, guard, admin_token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth =
+            HeaderValue::from_str(&auth_header_with_token(&admin_token)).unwrap();
+        let mut collection = db::Media {
+            title: "Comedy".into(),
+            kind: db::MediaKind::Collection,
+            ..Default::default()
+        };
+        collection
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let cover = |language: &'static str| async move {
+            db::MediaImage::get_translated(
+                &ctx.db,
+                &[collection.id],
+                &language
+                    .parse()
+                    .unwrap(),
+                db::ImageKind::Primary,
+            )
+            .await
+            .unwrap()
+            .remove(&collection.id)
+        };
+        let retitle = |language: &'static str, name: &'static str| {
+            let auth = auth.clone();
+            let server = &server;
+            async move {
+                server
+                    .post(&format!(
+                        "/items/{}?RemuxMetadataLanguage={language}",
+                        collection.id
+                    ))
+                    .add_header(AUTHORIZATION, auth)
+                    .json(&json!({ "Name": name }))
+                    .await
+                    .assert_status(StatusCode::NO_CONTENT);
+            }
+        };
+        retitle("es", "Comedia").await;
+        server
+            .get(&format!("/items/{}/images/primary", collection.id))
+            .await
+            .assert_status_ok();
+        let spanish = cover("es")
+            .await
+            .expect("a Spanish cover is generated");
+        assert!(
+            cover("fr")
+                .await
+                .is_none()
+        );
+
+        // A title added after the default cover exists gets its own cover.
+        retitle("fr", "Comédie").await;
+        let french = cover("fr")
+            .await
+            .expect("a French cover is generated");
+        assert!(
+            french
+                .path
+                .contains(".generated.")
+        );
+        assert_eq!(
+            cover("es")
+                .await
+                .map(|i| i.id),
+            Some(spanish.id),
+            "the Spanish cover is untouched"
+        );
+
+        // A Spanish retitle redraws only the Spanish cover.
+        let first = std::fs::read(&spanish.path).unwrap();
+        retitle("es", "Comedias").await;
+        let redrawn = cover("es")
+            .await
+            .unwrap();
+        assert_ne!(redrawn.id, spanish.id);
+        assert_ne!(std::fs::read(&redrawn.path).unwrap(), first);
+        assert_eq!(
+            cover("fr")
+                .await
+                .map(|i| i.id),
+            Some(french.id)
+        );
+
+        // An admin's Spanish upload survives a Spanish retitle.
+        server
+            .post(&format!(
+                "/items/{}/images/primary?RemuxMetadataLanguage=es",
+                collection.id
+            ))
+            .add_header(AUTHORIZATION, auth.clone())
+            .text("aGVsbG8=")
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        let uploaded = cover("es")
+            .await
+            .unwrap();
+        retitle("es", "Comedia").await;
+        assert_eq!(
+            cover("es")
+                .await
+                .map(|i| i.path),
+            Some(uploaded.path)
+        );
+        let _ =
+            std::fs::remove_dir_all(crate::services::image::ImageService::image_dir(
+                &ctx.config
+                    .data_dir,
+                collection.id,
+            ));
     }
 }

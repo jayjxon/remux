@@ -468,6 +468,56 @@ pub async fn get_items(
         None
     };
 
+    // Promoted media libraries are collection rows, but their BoxSets are
+    // independent collection records rather than children of the library.
+    // Shape the Collections-tab request into an ordinary BoxSet query here,
+    // rather than passing the library into the collection-browse code below.
+    let library_boxset_collection_media_kinds = parent
+        .as_ref()
+        .filter(|p| {
+            p.kind == db::MediaKind::Collection
+                && p.promoted
+                && !p.is_group_container()
+                && q.recursive
+                // Only a BoxSet-only request (the Collections tab). One that
+                // also asks for other types (`Movie,BoxSet`) keeps the
+                // library's normal browse, which returns those types too.
+                && q.include_item_types
+                    .as_deref()
+                    .is_some_and(|types| types == [api::MediaType::BoxSet])
+        })
+        .and_then(|p| match p.collection_media_kind {
+            Some(db::CollectionMediaKind::Movie) => Some(vec![
+                db::CollectionMediaKind::Movie,
+                db::CollectionMediaKind::Mixed,
+            ]),
+            Some(db::CollectionMediaKind::Series) => Some(vec![
+                db::CollectionMediaKind::Series,
+                db::CollectionMediaKind::Mixed,
+            ]),
+            Some(db::CollectionMediaKind::Mixed) => Some(vec![
+                db::CollectionMediaKind::Movie,
+                db::CollectionMediaKind::Series,
+                db::CollectionMediaKind::Mixed,
+            ]),
+            // Music, Playlist and undeclared libraries can't hold BoxSets. Keep
+            // them on the BoxSet-query path with a kind filter that matches
+            // nothing, rather than letting them fall through to the
+            // collection-browse code below: that path treats the library as a
+            // collection and answers with the library's own members instead of
+            // BoxSets (and used to panic for manual libraries).
+            _ => Some(Vec::new()),
+        });
+    let library_boxset_query = library_boxset_collection_media_kinds.is_some();
+    let parent = if library_boxset_query {
+        q.promoted = Some(false);
+        q.parent_id = None;
+        q.include_item_types = Some(vec![api::MediaType::BoxSet]);
+        None
+    } else {
+        parent
+    };
+
     // Apply the collection's default sort override when the client sends no sort
     // preference or its built-in default sort (treated as "no preference").
     if let Some(ref p) = parent {
@@ -663,6 +713,9 @@ pub async fn get_items(
                     Some(&server_config),
                     None,
                     None,
+                    // A search in a library's Collections tab keeps to the
+                    // library's kind of BoxSets.
+                    library_boxset_collection_media_kinds.as_deref(),
                 )
                 .await
                 {
@@ -807,7 +860,7 @@ pub async fn get_items(
         }
 
         // collection browse
-        if parent.kind == db::MediaKind::Collection {
+        if parent.kind == db::MediaKind::Collection && !library_boxset_query {
             // Manual group container browse.
             if parent.is_group_container()
                 && parent.collection_kind == Some(db::CollectionKind::Manual)
@@ -828,6 +881,7 @@ pub async fn get_items(
                     true,
                     Some(&session.user),
                     Some(&server_config),
+                    None,
                     None,
                     None,
                 )
@@ -867,6 +921,7 @@ pub async fn get_items(
                     Some(&server_config),
                     smart_filter,
                     None,
+                    None,
                 )
                 .await?;
                 return Ok(ItemsQueryResultBuilder::with_items(
@@ -897,6 +952,7 @@ pub async fn get_items(
                     Some(&server_config),
                     None,
                     Some(&parent),
+                    None,
                 )
                 .await?;
                 return Ok(ItemsQueryResultBuilder::with_items(
@@ -1019,6 +1075,7 @@ pub async fn get_items(
                 Some(&server_config),
                 smart_filter,
                 Some(&parent),
+                None,
             )
             .await?;
 
@@ -1087,6 +1144,7 @@ pub async fn get_items(
         Some(&server_config),
         None,
         parent.as_ref(),
+        library_boxset_collection_media_kinds.as_deref(),
     )
     .await?;
 
@@ -1128,6 +1186,7 @@ pub async fn get_items(
                 Some(&server_config),
                 None,
                 parent.as_ref(),
+                library_boxset_collection_media_kinds.as_deref(),
             )
             .await?;
         }
@@ -2488,6 +2547,9 @@ async fn item_for_user(
                         .user
                         .id,
                 ),
+                // A detail request can show the previous source list while the
+                // addons are asked again.
+                true,
             )
             .await
             .log_err("failed to refresh sources");
@@ -4274,11 +4336,20 @@ pub struct UpdateItemRequest {
     lock_data: Option<bool>,
 }
 
+/// Remux extension: the metadata language an item edit's Name and Overview
+/// are saved in, instead of the admin's own.
+#[query]
+#[derive(Debug)]
+pub struct EditLanguageQuery {
+    remux_metadata_language: Option<remux_sdks::remux::MetadataLanguage>,
+}
+
 #[post("/items/{id}")]
 pub async fn update_item(
     State(state): State<AppState>,
     session: auth::AdminSession,
     PlayableItemId { id, .. }: PlayableItemId,
+    Query(edit): Query<EditLanguageQuery>,
     Json(payload): Json<UpdateItemRequest>,
 ) -> Result<StatusCode> {
     let mut media = db::Media::get_by_id(
@@ -4289,17 +4360,21 @@ pub async fn update_item(
     )
     .await?
     .context_not_found("Item not found")?;
-    // Name and Overview are edited in the admin's own metadata language.
+    // Name and Overview are edited in the requested language, or else the
+    // admin's own metadata language.
     let editor_language = session
-        .metadata_language(
+        .editing_language(
             &state
                 .ctx
                 .db,
+            edit.remux_metadata_language,
         )
         .await;
 
+    // A generated collection cover shows the title in each language.
+    let mut retitled_cover = false;
     if let Some(language) = &editor_language {
-        db::MediaTranslation::save_edit(
+        retitled_cover = db::MediaTranslation::save_edit(
             &state
                 .ctx
                 .db,
@@ -4313,7 +4388,8 @@ pub async fn update_item(
                 .as_deref(),
         )
         .await
-        .context_bad_request("Failed to save translation")?;
+        .context_bad_request("Failed to save translation")?
+            && media.kind == db::MediaKind::Collection;
     } else {
         if let Some(name) = payload.name {
             media.title = name;
@@ -4354,6 +4430,21 @@ pub async fn update_item(
         )
         .await
         .context_bad_request("Failed to save item")?;
+    if retitled_cover && let Some(language) = &editor_language {
+        ImageService::retitle_language_cover(
+            &state
+                .ctx
+                .config
+                .data_dir,
+            &media,
+            language,
+            &state
+                .ctx
+                .db,
+        )
+        .await
+        .context_internal("Failed to regenerate collection image")?;
+    }
     if clear_description {
         db::Media::clear_description(
             &state
@@ -6601,6 +6692,346 @@ mod tests {
             .assert_status(http::StatusCode::NOT_FOUND);
     }
 
+    async fn insert_library(
+        db: &sqlx::SqlitePool,
+        title: &str,
+        media_kind: Option<db::CollectionMediaKind>,
+        collection_kind: db::CollectionKind,
+    ) -> db::Media {
+        let now = Utc::now().naive_utc();
+        let mut library = db::Media {
+            title: title.to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(collection_kind),
+            collection_media_kind: media_kind,
+            promoted: true,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        library
+            .save(db)
+            .await
+            .unwrap();
+        library
+    }
+
+    #[tokio::test]
+    async fn items_boxsets_work_unscoped_and_scoped_to_library_ids() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let movie_library = insert_library(
+            db,
+            "Test BoxSet Browse Movies",
+            Some(db::CollectionMediaKind::Movie),
+            db::CollectionKind::Smart,
+        )
+        .await;
+        let series_library = insert_library(
+            db,
+            "Test BoxSet Browse Shows",
+            Some(db::CollectionMediaKind::Series),
+            db::CollectionKind::Smart,
+        )
+        .await;
+        let empty_library = insert_library(
+            db,
+            "Test BoxSet Browse Music",
+            Some(db::CollectionMediaKind::Music),
+            db::CollectionKind::Smart,
+        )
+        .await;
+
+        let movie =
+            insert_media(db, "Movie in library", db::MediaKind::Movie, "tt2000001")
+                .await;
+        let series =
+            insert_media(db, "Show in library", db::MediaKind::Series, "tt2000002")
+                .await;
+        let movie_boxset =
+            insert_smart_collection(db, "Movie BoxSet", db::CollectionMediaKind::Movie)
+                .await;
+        let series_boxset = insert_smart_collection(
+            db,
+            "Series BoxSet",
+            db::CollectionMediaKind::Series,
+        )
+        .await;
+        for (collection, member) in [(&movie_boxset, &movie), (&series_boxset, &series)]
+        {
+            db::MediaRelation::add_collection_items(db, &collection.id, &[member.id])
+                .await
+                .unwrap();
+        }
+
+        let query = |parent_id: Option<String>| {
+            let mut request = server
+                .get("/items")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .add_query_param("Recursive", "true")
+                .add_query_param("IncludeItemTypes", "BoxSet")
+                .add_query_param("Fields", "ChildCount,RecursiveItemCount");
+            if let Some(id) = parent_id {
+                request = request.add_query_param("ParentId", id);
+            }
+            request
+        };
+
+        let unscoped: serde_json::Value = query(None)
+            .await
+            .json();
+        let unscoped_names: Vec<&str> = unscoped["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["Name"].as_str())
+            .collect();
+        assert!(unscoped_names.contains(&"Movie BoxSet"));
+        assert!(unscoped_names.contains(&"Series BoxSet"));
+
+        for (library_id, expected_name) in [
+            (
+                movie_library
+                    .id
+                    .to_string(),
+                "Movie BoxSet",
+            ),
+            (
+                series_library
+                    .id
+                    .to_string(),
+                "Series BoxSet",
+            ),
+        ] {
+            let scoped: serde_json::Value = query(Some(library_id))
+                .await
+                .json();
+            let scoped_names: Vec<&str> = scoped["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["Name"].as_str())
+                .collect();
+            assert_eq!(scoped_names, vec![expected_name]);
+        }
+
+        let empty: serde_json::Value = query(Some(
+            empty_library
+                .id
+                .to_string(),
+        ))
+        .await
+        .json();
+        assert_eq!(
+            empty["Items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(empty["TotalRecordCount"], 0);
+    }
+
+    #[tokio::test]
+    async fn items_boxsets_scoped_to_manual_library_do_not_panic() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let manual_library = insert_library(
+            db,
+            "Test Manual BoxSet Browse Movies",
+            Some(db::CollectionMediaKind::Movie),
+            db::CollectionKind::Manual,
+        )
+        .await;
+        let movie = insert_media(
+            db,
+            "Movie in manual library BoxSet",
+            db::MediaKind::Movie,
+            "tt2000003",
+        )
+        .await;
+        let movie_boxset = insert_smart_collection(
+            db,
+            "Manual Library Movie BoxSet",
+            db::CollectionMediaKind::Movie,
+        )
+        .await;
+        db::MediaRelation::add_collection_items(db, &movie_boxset.id, &[movie.id])
+            .await
+            .unwrap();
+
+        let response: serde_json::Value = server
+            .get("/items")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_query_param(
+                "ParentId",
+                manual_library
+                    .id
+                    .to_string(),
+            )
+            .add_query_param("Recursive", "true")
+            .add_query_param("IncludeItemTypes", "BoxSet")
+            .await
+            .json();
+        let names: Vec<&str> = response["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["Name"].as_str())
+            .collect();
+
+        assert_eq!(names, vec!["Manual Library Movie BoxSet"]);
+    }
+
+    // A request for other types next to BoxSet (`Movie,BoxSet`) is not the
+    // Collections tab: it keeps the library's normal browse, so the library's
+    // movies are still returned.
+    #[tokio::test]
+    async fn items_movie_and_boxset_request_keeps_the_library_members() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let library = insert_library(
+            db,
+            "Test Mixed Type Browse Movies",
+            Some(db::CollectionMediaKind::Movie),
+            db::CollectionKind::Smart,
+        )
+        .await;
+        let mut movie = insert_media(
+            db,
+            "Movie in mixed type browse",
+            db::MediaKind::Movie,
+            "tt2000009",
+        )
+        .await;
+        // Older than the "released within a year" cutoff for movies.
+        movie.released_at = Some(Utc::now().naive_utc() - chrono::Duration::days(800));
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let response: serde_json::Value = server
+            .get("/items")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_query_param(
+                "ParentId",
+                library
+                    .id
+                    .to_string(),
+            )
+            .add_query_param("Recursive", "true")
+            .add_query_param("IncludeItemTypes", "Movie,BoxSet")
+            .await
+            .json();
+        let names: Vec<&str> = response["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["Name"].as_str())
+            .collect();
+
+        assert!(names.contains(&"Movie in mixed type browse"), "{response}");
+    }
+
+    // A promoted library whose declared kind can't hold BoxSets (music,
+    // playlists, or no declared kind at all) has an empty Collections tab. It
+    // must be answered by the BoxSet query matching nothing — falling through to
+    // the collection-browse code answers with the library's own members instead,
+    // and used to panic when the library was a manual collection.
+    #[tokio::test]
+    async fn items_boxsets_scoped_to_library_without_boxsets_is_empty() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let member_movie = insert_media(
+            db,
+            "Movie in a library member BoxSet",
+            db::MediaKind::Movie,
+            "tt2000005",
+        )
+        .await;
+        // Non-empty on purpose: an empty BoxSet is dropped by
+        // `exclude_childless`, which would hide the fall-through this test guards.
+        let boxset = insert_smart_collection(
+            db,
+            "BoxSet member of a non-boxset library",
+            db::CollectionMediaKind::Movie,
+        )
+        .await;
+        db::MediaRelation::add_collection_items(db, &boxset.id, &[member_movie.id])
+            .await
+            .unwrap();
+
+        for media_kind in [
+            Some(db::CollectionMediaKind::Music),
+            Some(db::CollectionMediaKind::Playlist),
+            None,
+        ] {
+            for collection_kind in
+                [db::CollectionKind::Smart, db::CollectionKind::Manual]
+            {
+                let library = insert_library(
+                    db,
+                    "Test BoxSet Browse Without BoxSets",
+                    media_kind.clone(),
+                    collection_kind.clone(),
+                )
+                .await;
+                db::MediaRelation::add_collection_items(db, &library.id, &[boxset.id])
+                    .await
+                    .unwrap();
+
+                let response: serde_json::Value = server
+                    .get("/items")
+                    .add_header(
+                        http::header::AUTHORIZATION,
+                        HeaderValue::from_str(&auth).unwrap(),
+                    )
+                    .add_query_param(
+                        "ParentId",
+                        library
+                            .id
+                            .to_string(),
+                    )
+                    .add_query_param("Recursive", "true")
+                    .add_query_param("IncludeItemTypes", "BoxSet")
+                    .await
+                    .json();
+
+                assert_eq!(
+                    response["Items"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    0,
+                    "{media_kind:?} {collection_kind:?} library must not expose BoxSets: {response}"
+                );
+                assert_eq!(response["TotalRecordCount"], 0);
+            }
+        }
+    }
+
     // Requests movies from a series-only smart collection; must return nothing.
     #[tokio::test]
     async fn test_include_item_types_mismatched_returns_empty() {
@@ -7374,6 +7805,124 @@ mod tests {
                 .any(|item| item["Id"].as_str() == Some(group_id.as_str())),
             "a group container with no sub-collections yet must still appear in /UserViews; got: {body}"
         );
+    }
+
+    /// A collection or folder promoted to a view takes its name from the
+    /// reader's metadata language, in /UserViews and the bare /Items root,
+    /// once an admin has saved a name for that language.
+    #[tokio::test]
+    async fn userviews_show_names_in_the_readers_language() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user_id = get_user_id(
+            &server,
+            auth.to_str()
+                .unwrap(),
+        )
+        .await;
+        add_reader(db, "es").await;
+
+        let mut ids = Vec::new();
+        for (title, kind, media_kind) in [
+            (
+                "Group",
+                db::MediaKind::Collection,
+                db::CollectionMediaKind::Collection,
+            ),
+            (
+                "Plain Folder",
+                db::MediaKind::Folder,
+                db::CollectionMediaKind::Collection,
+            ),
+        ] {
+            let mut m = db::Media {
+                title: title.to_string(),
+                kind,
+                collection_kind: Some(db::CollectionKind::Manual),
+                collection_media_kind: Some(media_kind),
+                promoted: true,
+                ..Default::default()
+            };
+            m.save(db)
+                .await
+                .unwrap();
+            server
+                .post(&format!("/items/{}?RemuxMetadataLanguage=es", m.id))
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .json(&serde_json::json!({ "Name": format!("{title} ES") }))
+                .await
+                .assert_status(http::StatusCode::NO_CONTENT);
+            ids.push(
+                m.id.to_string()
+                    .replace('-', ""),
+            );
+        }
+
+        let names = |body: &serde_json::Value| -> Vec<(String, String)> {
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| {
+                    ids.contains(
+                        &i["Id"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                    )
+                })
+                .map(|i| {
+                    (
+                        i["Id"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                        i["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                    )
+                })
+                .collect()
+        };
+        let get = |path: &'static str| {
+            let server = &server;
+            let auth = auth.clone();
+            async move {
+                server
+                    .get(path)
+                    .add_header(http::header::AUTHORIZATION, auth)
+                    .await
+                    .json::<serde_json::Value>()
+            }
+        };
+        for path in ["/userviews", "/items"] {
+            let shown = names(&get(path).await);
+            assert_eq!(shown.len(), 2, "{path}: {shown:?}");
+            assert!(
+                shown
+                    .iter()
+                    .all(|(_, n)| !n.ends_with(" ES")),
+                "{path} before choosing a language: {shown:?}"
+            );
+        }
+
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "es" } }))
+            .await;
+        for path in ["/userviews", "/items"] {
+            let mut shown: Vec<String> = names(&get(path).await)
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect();
+            shown.sort();
+            assert_eq!(shown, ["Group ES", "Plain Folder ES"], "{path}");
+        }
     }
 
     // Like Jellyfin, a bare /Items lists the root (the user's views), not the library.
@@ -8673,6 +9222,52 @@ mod tests {
             )
             .await
             .assert_status(http::StatusCode::NO_CONTENT);
+    }
+
+    /// Jellyfin always sends `LibraryOptions.PathInfos`, empty when a library
+    /// has no folders, and clients such as Tunarr reject a library without it
+    /// (#840).
+    #[tokio::test]
+    async fn virtual_folders_always_list_path_infos() {
+        let (server, guard, token) = authenticated_server().await;
+        let now = Utc::now().naive_utc();
+        let mut library = db::Media {
+            title: "Movies".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            promoted: true,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        library
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let folders: serde_json::Value = server
+            .get("/library/virtualfolders")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await
+            .json();
+        let folders = folders
+            .as_array()
+            .unwrap();
+        assert!(!folders.is_empty(), "{folders:?}");
+        for folder in folders {
+            assert_eq!(
+                folder["LibraryOptions"]["PathInfos"],
+                serde_json::json!([]),
+                "{folder}"
+            );
+        }
     }
 
     // update_virtual_folder must reject collection_type=collections when collection_kind is absent.
@@ -10612,6 +11207,65 @@ mod tests {
             .await
             .assert_status(http::StatusCode::NO_CONTENT);
         assert_eq!(description().await, None);
+    }
+
+    /// `?RemuxMetadataLanguage=` saves Name and Overview for that language's
+    /// readers and leaves the server-language row alone.
+    #[tokio::test]
+    async fn update_item_saves_name_in_the_requested_language() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let movie =
+            insert_media(db, "Server Title", db::MediaKind::Movie, "tt1000907").await;
+        let update = |query: &str| {
+            server
+                .post(&format!("/items/{}{query}", movie.id))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .json(&serde_json::json!({ "Name": "Titulo", "Overview": "Trama." }))
+        };
+
+        update("?RemuxMetadataLanguage=es")
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+        let stored = db::Media::get_by_id(db, &movie.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.title, "Server Title");
+        assert_eq!(stored.description, None);
+        let es = db::MediaTranslation::get_for_media_ids(
+            db,
+            &[movie.id],
+            &"es"
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .remove(&movie.id)
+        .unwrap();
+        assert_eq!(
+            es.title
+                .as_deref(),
+            Some("Titulo")
+        );
+        assert_eq!(
+            es.description
+                .as_deref(),
+            Some("Trama.")
+        );
+        assert_eq!(es.source, db::TranslationSource::Manual);
+
+        update("?RemuxMetadataLanguage=english")
+            .expect_failure()
+            .await
+            .assert_status(http::StatusCode::BAD_REQUEST);
     }
 
     async fn set_policy_filter(db: &sqlx::SqlitePool, filter: CollectionFilter) {

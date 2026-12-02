@@ -333,8 +333,7 @@ async fn items_playbackinfo_inner(
             .await?
             .context_not_found("not found")?;
     // The source that will play must be allowed, and so must the title in the
-    // URL when a MediaSourceId names something else (another title or one of
-    // its streams).
+    // URL when a MediaSourceId names something else (one of its streams).
     let title = match media_source_id {
         Some(source_id) if source_id != id => {
             MediaResolveService::resolve_item(id, &state.ctx).await?
@@ -1658,12 +1657,13 @@ async fn videos_stream_inner(
         }
         // If the producing addon has http_redirect_stream enabled, issue a 302
         // directly to the stream URL instead of proxying bytes through remux.
-        // Only a URL the client can fetch on its own qualifies:
-        // `client_reachable_url` returns None for an internal host, and for one
-        // that needs request headers only remux would send — a client
-        // redirected to either just fails to connect or is rejected.
-        if let (Some(addon_id), Some(url)) = (si.addon_id, si.client_reachable_url()) {
-            if state
+        // Only a URL the client can open itself qualifies: `client_reachable_url`
+        // returns None for a host only remux can reach, for a stream carrying
+        // `notWebReady`, and for one whose request headers only remux would
+        // send. A client redirected to any of those either fails to connect or
+        // is rejected by the origin.
+        if let (Some(addon_id), Some(url)) = (si.addon_id, si.client_reachable_url())
+            && state
                 .ctx
                 .addons
                 .get(addon_id)
@@ -1672,9 +1672,8 @@ async fn videos_stream_inner(
                         .http_redirect_stream
                 })
                 .unwrap_or(false)
-            {
-                return Ok(axum::response::Redirect::temporary(url).into_response());
-            }
+        {
+            return Ok(axum::response::Redirect::temporary(url).into_response());
         }
 
         let resp = if let Some(addon_id) = descriptor.addon_id() {
@@ -1964,6 +1963,9 @@ pub async fn audio_universal(
                     .user
                     .id,
             ),
+            // Never hold PlaybackInfo for a refresh whose previous list is
+            // still stored.
+            true,
         )
         .await
         .inspect_err(|e| error!("refresh_streams failed: {e:#}"));
@@ -6213,7 +6215,7 @@ mod tests {
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&auth).unwrap(),
             )
-            .json(&default_user_config())
+            .json(&user_config_with(json!({ "SubtitleMode": "Always" })))
             .await;
 
         let resp = server
@@ -6336,7 +6338,7 @@ mod tests {
                 HeaderValue::from_str(&auth).unwrap(),
             )
             .json(&user_config_with(
-                json!({ "SubtitleLanguagePreference": "" }),
+                json!({ "SubtitleLanguagePreference": "", "SubtitleMode": "Always" }),
             ))
             .await;
 
@@ -6411,7 +6413,7 @@ mod tests {
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&auth).unwrap(),
             )
-            .json(&default_user_config())
+            .json(&user_config_with(json!({ "SubtitleMode": "Always" })))
             .await;
 
         let resp = server
@@ -6617,18 +6619,31 @@ mod tests {
             .await
             .unwrap();
         let stream_path = format!("/videos/{}/stream.mkv", hidden_stream.id);
-        let playback_info = |source: uuid::Uuid| {
+        let playback_info = |item: uuid::Uuid| {
             server
-                .post(&format!("/items/{}/playbackinfo", allowed.id))
+                .post(&format!("/items/{item}/playbackinfo"))
                 .add_header(http::header::AUTHORIZATION, auth.clone())
-                .json(&json!({ "MediaSourceId": source }))
+                .json(&json!({ "MediaSourceId": hidden_stream.id }))
         };
 
         set_age_limit(0).await;
-        playback_info(hidden_stream.id)
+        playback_info(hidden.id)
             .expect_failure()
             .await
             .assert_status(StatusCode::NOT_FOUND);
+        let body: serde_json::Value = playback_info(allowed.id)
+            .await
+            .json();
+        assert_eq!(
+            body["MediaSources"][0]["Id"],
+            json!(
+                allowed
+                    .id
+                    .simple()
+                    .to_string()
+            ),
+            "{body}"
+        );
         server
             .get(&stream_path)
             .add_header(http::header::AUTHORIZATION, auth.clone())
@@ -6638,7 +6653,7 @@ mod tests {
 
         // Once the limit allows the title, the same requests succeed.
         set_age_limit(16).await;
-        playback_info(hidden_stream.id)
+        playback_info(hidden.id)
             .await
             .assert_status_ok();
         server

@@ -4,10 +4,10 @@ pub const CHUNK_SIZE: usize = 250;
 pub(crate) const SQLITE_VAR_LIMIT: usize = 999;
 
 /// ORDER BY expression for `ItemSortBy::DateCreated`. Served by the
-/// `idx_media_created_at_sort` expression index (migration
-/// 202609240001); the two must stay textually identical or SQLite falls back
-/// to scanning and sorting the whole media table.
-pub(crate) const DATE_CREATED_ORDER_EXPR: &str = "datetime(created_at)";
+/// `idx_media_created_epoch` and `idx_media_kind_created_epoch` expression
+/// indexes (migration 202612030051); they must stay textually identical or
+/// SQLite falls back to reading and sorting every matching row.
+pub(crate) const DATE_CREATED_ORDER_EXPR: &str = "unixepoch(created_at)";
 
 static DB_WRITE_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(1));
@@ -667,7 +667,9 @@ impl MediaRelation {
                     .push_bind(&item.character);
             });
 
-            qb.push(" ON CONFLICT (left_media_id, right_media_id, COALESCE(role, '')) DO UPDATE SET weight = excluded.weight, character = excluded.character");
+            qb.push(" ON CONFLICT (left_media_id, right_media_id, COALESCE(role, '')) DO UPDATE SET weight = excluded.weight, character = excluded.character \
+                 WHERE (media_relations.weight, media_relations.character) \
+                   IS NOT (excluded.weight, excluded.character)");
 
             qb.build()
                 .execute(&mut *conn)
@@ -1691,6 +1693,8 @@ pub struct MediaFilter {
     pub parent_id: Option<Uuid>,
     /// Filter by multiple parent IDs (OR). Used for programs by channel.
     pub parent_ids: Option<Vec<Uuid>>,
+    /// Restrict collection rows to these declared content-library kinds.
+    pub collection_media_kinds: Option<Vec<CollectionMediaKind>>,
     pub promoted: Option<bool>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -1840,11 +1844,11 @@ pub struct StreamGroupData {
 }
 
 /// When each addon last fetched streams for an item: item id → addon id →
-/// fetch time. Only the last minute decides whether to fetch again
-/// (`STREAMS_TTL_SECS`), and a restart just fetches once more, so it lives in
-/// memory. Entries outlast that minute so an addon whose latest fetch
-/// returned nothing keeps its older rows hidden; rows older than a day are
-/// deleted anyway.
+/// fetch time. Only the server's `stream_ttl_secs` (60 s by default, an hour
+/// at most) decides whether to fetch again, and a restart just fetches once
+/// more, so it lives in memory. Entries outlast that TTL so an addon whose
+/// latest fetch returned nothing keeps its older rows hidden; rows older than
+/// a day are deleted anyway.
 static STREAM_FETCHES: LazyLock<
     moka::sync::Cache<Uuid, Arc<HashMap<Uuid, NaiveDateTime>>>,
 > = LazyLock::new(|| {
@@ -2020,6 +2024,10 @@ pub struct Media {
     pub sort_order: Option<i64>,
     /// User-defined name override; takes precedence over `title` for display.
     pub custom_name: Option<String>,
+    /// Admin-pinned XMLTV channel id; the guide import uses it instead of
+    /// `tvg_id`. Set only by the channel PATCH, never by an import.
+    #[sqlx(default)]
+    pub guide_id: Option<String>,
     pub program_kind: Option<ProgramKind>,
 
     // --- playlist ownership ---
@@ -3375,13 +3383,95 @@ impl Media {
                 locked_fields = CASE WHEN media.id IS NOT NULL THEN media.locked_fields ELSE excluded.locked_fields END,
                 collection_image_config = COALESCE(media.collection_image_config, excluded.collection_image_config),
                 album_kind = COALESCE(excluded.album_kind, media.album_kind),
-                end_date = COALESCE(excluded.end_date, media.end_date)",
+                end_date = COALESCE(excluded.end_date, media.end_date)
+            -- Skip the write when nothing would change, so a refresh that
+            -- finds the same metadata leaves the row, its index entries and
+            -- updated_at alone. The right side repeats the values set above.
+            -- Columns that always keep the stored value are left out, and so
+            -- is refreshed_at: it is written on its own below. Streams and
+            -- live TV rows are always written: updated_at is their fetch
+            -- stamp, and rows it doesn't move are pruned as stale.
+            WHERE media.kind IN ('stream', 'tv_channel', 'tv_program')
+               OR (
+                media.title, media.idx, media.released_at, media.digital_released_at,
+                media.runtime, media.rating_critic, media.rating_audience,
+                media.description, media.trailers, media.stream_info,
+                media.external_ids, media.external_ratings, media.probe_data,
+                media.grandparent_id, media.promoted, media.certification,
+                media.certification_age, media.parent_id, media.parent_idx,
+                media.live_start, media.live_end, media.tvg_id, media.channel_number,
+                media.status, media.country, media.program_kind,
+                media.original_language, media.album_kind, media.end_date
+               ) IS NOT (
+                CASE WHEN media.custom_name IS NOT NULL THEN media.title ELSE excluded.title END,
+                COALESCE(excluded.idx, media.idx),
+                COALESCE(excluded.released_at, media.released_at),
+                COALESCE(excluded.digital_released_at, media.digital_released_at),
+                COALESCE(excluded.runtime, media.runtime),
+                COALESCE(excluded.rating_critic, media.rating_critic),
+                COALESCE(excluded.rating_audience, media.rating_audience),
+                COALESCE(excluded.description, media.description),
+                COALESCE(excluded.trailers, media.trailers),
+                COALESCE(excluded.stream_info, media.stream_info),
+                json_patch(
+                    CASE WHEN json_valid(media.external_ids)
+                         THEN media.external_ids ELSE '{}' END,
+                    excluded.external_ids
+                ),
+                COALESCE(excluded.external_ratings, media.external_ratings),
+                COALESCE(excluded.probe_data, media.probe_data),
+                excluded.grandparent_id,
+                excluded.promoted,
+                excluded.certification,
+                excluded.certification_age,
+                excluded.parent_id,
+                COALESCE(excluded.parent_idx, media.parent_idx),
+                excluded.live_start,
+                excluded.live_end,
+                excluded.tvg_id,
+                excluded.channel_number,
+                COALESCE(excluded.status, media.status),
+                COALESCE(excluded.country, media.country),
+                excluded.program_kind,
+                COALESCE(excluded.original_language, media.original_language),
+                COALESCE(excluded.album_kind, media.album_kind),
+                COALESCE(excluded.end_date, media.end_date)
+               )",
             );
 
             query_builder
                 .build()
                 .execute(&mut *tx)
                 .await?;
+
+            // refreshed_at moves on every refresh that reached an addon, also
+            // when the metadata is the same. Set it alone so such a row keeps
+            // its updated_at and index entries. A row written above already
+            // has it and matches nothing here.
+            let refreshed: Vec<(&Uuid, &NaiveDateTime)> = chunk
+                .iter()
+                .filter_map(|item| {
+                    item.refreshed_at
+                        .as_ref()
+                        .map(|at| (&item.id, at))
+                })
+                .collect();
+            if !refreshed.is_empty() {
+                let mut qb = sqlx::QueryBuilder::new(
+                    "UPDATE media SET refreshed_at = v.column2 FROM (",
+                );
+                qb.push_values(refreshed, |mut b, (id, at)| {
+                    b.push_bind(id)
+                        .push_bind(at);
+                });
+                qb.push(
+                    ") AS v WHERE media.id = v.column1 \
+                     AND media.refreshed_at IS NOT v.column2",
+                );
+                qb.build()
+                    .execute(&mut *tx)
+                    .await?;
+            }
 
             let chunk_images: Vec<(Uuid, &MediaImage)> = chunk
                 .iter()
@@ -3426,13 +3516,20 @@ impl Media {
                         .is_empty()
                 })
             {
-                let mut qb = sqlx::QueryBuilder::new("UPDATE media SET ");
-                let mut sep = qb.separated(", ");
+                let mut qb = sqlx::QueryBuilder::new("UPDATE media SET updated_at = ");
+                qb.push_bind(now);
                 for field in &item.cleared {
-                    sep.push(format!("{field} = NULL"));
+                    qb.push(format!(", {field} = NULL"));
                 }
                 qb.push(" WHERE id = ")
                     .push_bind(item.id);
+                // Only when one of them still holds a value.
+                qb.push(" AND (");
+                let mut any = qb.separated(" OR ");
+                for field in &item.cleared {
+                    any.push(format!("{field} IS NOT NULL"));
+                }
+                qb.push(")");
                 qb.build()
                     .execute(&mut *tx)
                     .await?;
@@ -5405,6 +5502,18 @@ impl Media {
                     .is_none()
             {
                 qb.push(" AND kind != 'trailer'");
+            }
+            if let Some(kinds) = &filter.collection_media_kinds {
+                if kinds.is_empty() {
+                    qb.push(" AND 1 = 0");
+                } else {
+                    qb.push(" AND collection_media_kind IN (");
+                    let mut sep = qb.separated(", ");
+                    for kind in kinds {
+                        sep.push_bind(kind);
+                    }
+                    qb.push(")");
+                }
             }
             if let Some(kinds) = &filter.album_kinds {
                 if !kinds.is_empty() {
@@ -7416,6 +7525,7 @@ impl Media {
         server_config: Option<&api::ServerConfiguration>,
         smart_filter: Option<&remux_sdks::remux::CollectionFilter>,
         parent: Option<&Media>,
+        collection_media_kinds: Option<&[CollectionMediaKind]>,
     ) -> Result<FilterResult<Media>> {
         let user_policy = user
             .and_then(|u| {
@@ -7854,6 +7964,8 @@ impl Media {
                     }),
                 grandparent_id: filter.series_id,
                 parent: parent.cloned(),
+                collection_media_kinds: collection_media_kinds
+                    .map(|kinds| kinds.to_vec()),
                 exclude_childless: targeting_containers
                     && !filter
                         .include_childless
@@ -8169,6 +8281,13 @@ impl Media {
                 .map(|addon| (*addon, at)),
         );
         STREAM_FETCHES.insert(media_id, Arc::new(fetches));
+    }
+
+    /// Forgets every recorded stream fetch, so the next request for any item
+    /// asks its addons again whatever the stream TTL. Stored rows are then
+    /// served by each addon's newest rows, as after a restart.
+    pub fn forget_all_stream_fetches() {
+        STREAM_FETCHES.invalidate_all();
     }
 
     /// Expires item `media_id`'s stream cache, for every addon, so the next
@@ -10562,6 +10681,30 @@ fn upcoming_is_episode_level(
     }
 }
 
+/// SQL comparison operator for a `NumericOp`. `NotEq` compares with `=` and
+/// is negated by the caller.
+fn numeric_op_sql(op: remux_sdks::remux::NumericOp) -> &'static str {
+    use remux_sdks::remux::NumericOp;
+    match op {
+        NumericOp::Eq | NumericOp::NotEq => "=",
+        NumericOp::Gt => ">",
+        NumericOp::Lt => "<",
+        NumericOp::Gte => ">=",
+        NumericOp::Lte => "<=",
+    }
+}
+
+/// `(sql, negated)` comparing `expr` with `value`, as `filter_rule_to_sql`
+/// returns it.
+fn numeric_rule(
+    expr: &str,
+    op: remux_sdks::remux::NumericOp,
+    value: impl std::fmt::Display,
+) -> (String, bool) {
+    let sql = format!("{expr} {} {value}", numeric_op_sql(op));
+    (sql, op == remux_sdks::remux::NumericOp::NotEq)
+}
+
 /// SQL for "this episode is the first not-yet-aired one of a series `user_id`
 /// follows": one they have started, or put on their watchlist or favourites.
 /// Once an episode has aired it leaves the list (it is next up). Without a
@@ -10632,40 +10775,16 @@ fn filter_rule_to_sql(
     }
 
     match rule {
-        R::Year { op, value } => {
-            let negated = *op == NumericOp::NotEq;
-            let sql = match op {
-                NumericOp::Eq | NumericOp::NotEq => {
-                    format!("CAST(strftime('%Y', released_at) AS INTEGER) = {value}")
-                }
-                NumericOp::Gt => {
-                    format!("CAST(strftime('%Y', released_at) AS INTEGER) > {value}")
-                }
-                NumericOp::Lt => {
-                    format!("CAST(strftime('%Y', released_at) AS INTEGER) < {value}")
-                }
-            };
-            Some((sql, negated))
-        }
+        R::Year { op, value } => Some(numeric_rule(
+            "CAST(strftime('%Y', released_at) AS INTEGER)",
+            *op,
+            value,
+        )),
         R::RatingAudience { op, value } => {
-            let negated = *op == NumericOp::NotEq;
-            let sql = match op {
-                NumericOp::Eq | NumericOp::NotEq => {
-                    format!("rating_audience = {value}")
-                }
-                NumericOp::Gt => format!("rating_audience > {value}"),
-                NumericOp::Lt => format!("rating_audience < {value}"),
-            };
-            Some((sql, negated))
+            Some(numeric_rule("rating_audience", *op, value))
         }
         R::RatingCritic { op, value } => {
-            let negated = *op == NumericOp::NotEq;
-            let sql = match op {
-                NumericOp::Eq | NumericOp::NotEq => format!("rating_critic = {value}"),
-                NumericOp::Gt => format!("rating_critic > {value}"),
-                NumericOp::Lt => format!("rating_critic < {value}"),
-            };
-            Some((sql, negated))
+            Some(numeric_rule("rating_critic", *op, value))
         }
         R::ParentalRating { op, value } => {
             let negated = *op == NumericOp::NotEq;
@@ -10679,8 +10798,68 @@ fn filter_rule_to_sql(
                 NumericOp::Lt => format!(
                     "COALESCE(certification_age, (SELECT p.certification_age FROM media p WHERE p.id = COALESCE(media.grandparent_id, media.parent_id))) <= {value}"
                 ),
+                NumericOp::Gte | NumericOp::Lte => format!(
+                    "COALESCE(certification_age, (SELECT p.certification_age FROM media p WHERE p.id = COALESCE(media.grandparent_id, media.parent_id))) {} {value}",
+                    numeric_op_sql(*op)
+                ),
             };
             Some((sql, negated))
+        }
+        // Stored in seconds; compared in whole minutes.
+        R::Runtime { op, value } => {
+            Some(numeric_rule("(media.runtime / 60)", *op, value))
+        }
+        // One row per item in `media_metrics`; the range is served by the
+        // partial `idx_media_metrics_popularity_all_time` index. Not-equal is
+        // matched as `<>` inside the subquery rather than negated outside it:
+        // `NOT IN` would match every item without a metrics row.
+        R::Popularity { op, value } => {
+            let cmp = match op {
+                NumericOp::NotEq => format!("popularity_all_time <> {value}"),
+                op => numeric_rule("popularity_all_time", *op, value).0,
+            };
+            Some((
+                format!("media.id IN (SELECT media_id FROM media_metrics WHERE {cmp})"),
+                false,
+            ))
+        }
+        R::DateAdded { op, value } => {
+            // "Added fewer than N days ago" is "added after the moment N days
+            // ago", so the comparison flips. Written against
+            // DATE_CREATED_ORDER_EXPR so `idx_media_created_epoch` serves it.
+            let since = format!("unixepoch('now', '-{} days')", value.max(&0));
+            let negated = *op == NumericOp::NotEq;
+            let sql = match op {
+                NumericOp::Eq | NumericOp::NotEq => format!(
+                    "date({DATE_CREATED_ORDER_EXPR}, 'unixepoch') = date('now', '-{} days')",
+                    value.max(&0)
+                ),
+                NumericOp::Lt => format!("{DATE_CREATED_ORDER_EXPR} > {since}"),
+                NumericOp::Lte => format!("{DATE_CREATED_ORDER_EXPR} >= {since}"),
+                NumericOp::Gt => format!("{DATE_CREATED_ORDER_EXPR} < {since}"),
+                NumericOp::Gte => format!("{DATE_CREATED_ORDER_EXPR} <= {since}"),
+            };
+            Some((sql, negated))
+        }
+        R::SeriesStatus { op, values } => {
+            let list = in_list(values)?;
+            let negated = matches!(op, SetOp::IsNot | SetOp::NotIn);
+            Some((format!("lower(media.status) IN ({list})"), negated))
+        }
+        R::SeasonCount { op, value } => {
+            // CASE so the count only runs for series rows, through
+            // `idx_media_parent_kind_release`. Season 0 holds the specials.
+            // Other kinds get NULL, so a negated rule doesn't match them.
+            let (cmp, negated) = numeric_rule(
+                "(SELECT COUNT(*) FROM media s WHERE s.parent_id = media.id \
+                  AND s.kind = 'season' AND COALESCE(s.idx, 1) <> 0)",
+                *op,
+                value,
+            );
+            Some((
+                format!("CASE WHEN media.kind = 'series' THEN {cmp} ELSE NULL END"),
+                negated,
+            ))
         }
         R::Certification { op, values } => {
             let negated = matches!(op, SetOp::IsNot | SetOp::NotIn);
@@ -10999,7 +11178,47 @@ fn filter_rule_to_sql(
             Some((format!("media.kind IN ({list})"), negated))
         }
         R::MediaKind { .. } => None,
+        R::InProgress { value } => {
+            // Progress is one user's. With no requesting user nothing is in
+            // progress, rather than anything anyone has started.
+            let sql = user_id.map_or_else(|| "0".to_string(), in_progress_sql);
+            Some((sql, !*value))
+        }
     }
+}
+
+/// SQL for "`user_id` has started this and not finished it": a movie or
+/// episode with a resume position, or a series with a played or partly watched
+/// episode and an aired episode outside the specials they haven't played.
+///
+/// Both halves start from the user's own state rows (`idx_ums_user_play_state`);
+/// only the series they started are checked for an unplayed episode, through
+/// `idx_media_kind_grandparent`. The unary `+` keeps the air date out of index
+/// selection: with the sampled stats `PRAGMA optimize` writes, the planner
+/// otherwise picks `idx_media_kind_released_at` and walks every aired episode
+/// in the library once per started series.
+fn in_progress_sql(user_id: &Uuid) -> String {
+    format!(
+        "media.id IN (\
+          SELECT ums.media_id FROM user_media_state ums \
+          WHERE ums.user_id = X'{0}' AND ums.playback_position > 0 \
+          UNION \
+          SELECT started.series_id FROM (\
+            SELECT DISTINCT ep.grandparent_id AS series_id FROM user_media_state ums \
+            CROSS JOIN media ep ON ep.id = ums.media_id \
+            WHERE ums.user_id = X'{0}' \
+              AND (ums.play_count > 0 OR ums.playback_position > 0) \
+              AND ep.kind = 'episode' AND ep.grandparent_id IS NOT NULL) started \
+          WHERE EXISTS (SELECT 1 FROM media unplayed \
+            WHERE unplayed.kind = 'episode' \
+              AND unplayed.grandparent_id = started.series_id \
+              AND COALESCE(unplayed.parent_idx, 1) <> 0 \
+              AND +unplayed.released_at <= datetime('now') \
+              AND NOT EXISTS (SELECT 1 FROM user_media_state seen \
+                WHERE seen.user_id = X'{0}' AND seen.media_id = unplayed.id \
+                  AND seen.play_count > 0)))",
+        user_id.simple()
+    )
 }
 
 fn build_episode_relations_from_ep(
@@ -13639,7 +13858,7 @@ mod tests {
     /// table by DateCreated. Without an index on the exact ORDER BY expression
     /// SQLite scans and sorts every row (all kinds) to return LIMIT rows, which
     /// makes the endpoint scale with library size (~0.5 s at 1.7M rows).
-    /// The plan must walk `idx_media_created_at_sort` and skip the temp sort.
+    /// The plan must walk `idx_media_created_epoch` and skip the temp sort.
     #[tokio::test]
     async fn date_created_sort_uses_index_not_full_sort() {
         let db = crate::db::connect("sqlite::memory:", 10_000)
@@ -13661,8 +13880,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" | ");
         assert!(
-            plan.contains("idx_media_created_at_sort"),
-            "DateCreated sort must use idx_media_created_at_sort; plan: {plan}"
+            plan.contains("idx_media_created_epoch"),
+            "DateCreated sort must use idx_media_created_epoch; plan: {plan}"
         );
         assert!(
             !plan.contains("TEMP B-TREE"),
@@ -14525,7 +14744,7 @@ mod tests {
 
         async fn seed(ctx: &crate::AppContext, ids: ExternalIds) -> Uuid {
             let mut m = Media {
-                id: Uuid::from(&MediaIdRaw {
+                id: Uuid::from(&crate::db::MediaIdRaw {
                     kind: MediaKind::Movie,
                     external_ids: ids.clone(),
                     season: None,
@@ -15704,6 +15923,7 @@ mod tests {
                     None,
                     Some(&config),
                     Some(&smart),
+                    None,
                     None,
                 )
                 .await
@@ -17678,7 +17898,8 @@ mod played_filter_plan_tests {
             "sqlite_autoindex_user_media_state_1",
             "2458 2001 1",
         ),
-        ("media", "idx_media_created_at_sort", "1933995 401"),
+        ("media", "idx_media_created_epoch", "1933995 401"),
+        ("media", "idx_media_kind_created_epoch", "1933995 401 7"),
         ("media", "idx_media_kind_released_at", "1933995 401 36"),
         ("media", "idx_media_ext_stremio_id", "0 0"),
         ("media", "idx_media_ext_kitsu", "0 0"),
@@ -17705,14 +17926,13 @@ mod played_filter_plan_tests {
         ("media", "idx_media_released_year", "1292783 52"),
         ("media", "idx_media_id_kind_gp", "1933995 1 1 1"),
         ("media", "idx_media_kind_lower_title", "1933995 401 1"),
+        ("media", "idx_media_kind_title_avail", "1933995 401 1 1 1"),
         ("media", "idx_media_kind_grandparent", "1933995 401 59"),
         ("media", "idx_media_kind_enabled", "1933995 401 401"),
         ("media", "idx_media_live_end", "1933995 8"),
         ("media", "idx_media_digital_released_at", "1933995 4"),
         ("media", "idx_media_released_at", "1933995 4"),
         ("media", "idx_media_title", "1933995 1"),
-        ("media", "idx_media_grandparent_id", "1933995 106"),
-        ("media", "idx_media_parent_id", "1933995 37"),
         ("media", "idx_media_idx", "1933995 2001"),
         ("media", "sqlite_autoindex_media_1", "1933995 1"),
     ];
@@ -17835,6 +18055,55 @@ mod played_filter_plan_tests {
             .to_string();
         let plan = plan_with_sampled_stats(&sql, Some(&user_id)).await;
         assert_rollup_starts_from_play_state(&plan);
+    }
+
+    /// A library listing for one kind: the availability filter the listing
+    /// applies, as `get_by_filter` builds it.
+    fn library_listing_sql(select: &str, order: &str) -> String {
+        let kinds = vec![MediaKind::Movie];
+        let mut qb = sqlx::QueryBuilder::new(format!(
+            "EXPLAIN QUERY PLAN {select} FROM media WHERE 1=1"
+        ));
+        qb.push_in("kind", &kinds);
+        push_release_date_filter(
+            &mut qb,
+            "media",
+            chrono::Utc::now().naive_utc(),
+            false,
+        );
+        qb.push(order);
+        qb.sql()
+            .to_string()
+    }
+
+    /// Every kind shares the media table, so a library count that reads each
+    /// matching row to check its dates touches pages all over the table (one
+    /// Movies count read ~170k pages on a large library). The count must be
+    /// answered from an index alone.
+    #[tokio::test]
+    async fn library_count_is_answered_from_the_index() {
+        let sql = library_listing_sql("SELECT COUNT(*) as count", "");
+        let plan = plan_with_sampled_stats(&sql, None).await;
+        assert!(
+            plan.contains("USING COVERING INDEX idx_media_kind_title_avail (kind=?)"),
+            "the library count must not read media rows; plan: {plan}"
+        );
+    }
+
+    /// A name-sorted library page walks the index in name order and reads only
+    /// the rows it returns, instead of reading and sorting every row of the kind.
+    #[tokio::test]
+    async fn library_page_by_name_walks_the_index_in_order() {
+        let sql = library_listing_sql(
+            "SELECT *",
+            " ORDER BY title COLLATE NOCASE ASC LIMIT 50 OFFSET 0",
+        );
+        let plan = plan_with_sampled_stats(&sql, None).await;
+        assert!(
+            plan.contains("USING INDEX idx_media_kind_title_avail (kind=?)")
+                && !plan.contains("TEMP B-TREE FOR ORDER BY"),
+            "a name-sorted page must not sort every row of the kind; plan: {plan}"
+        );
     }
 
     /// The played filter still returns series through their played episodes,
@@ -17979,6 +18248,75 @@ mod played_filter_plan_tests {
         }
     }
 
+    /// `idx_media_parent_id` and `idx_media_grandparent_id` are dropped as
+    /// redundant: parent and grandparent lookups must still SEARCH one of the
+    /// composite indexes that start with the same column.
+    #[tokio::test]
+    async fn parent_lookups_search_composite_indexes_without_single_column_ones() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN \
+             ('idx_media_parent_id', 'idx_media_grandparent_id')",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert!(left.is_empty(), "redundant indexes still exist: {left:?}");
+
+        for (sql, index) in [
+            (
+                "SELECT id FROM media WHERE parent_id = ?",
+                "idx_media_parent_kind_",
+            ),
+            (
+                "SELECT id FROM media WHERE parent_id IN (?, ?)",
+                "idx_media_parent_kind_",
+            ),
+            (
+                "SELECT id FROM media WHERE parent_id = ? ORDER BY idx",
+                "idx_media_parent_kind_",
+            ),
+            (
+                "DELETE FROM media WHERE parent_id = ?",
+                "idx_media_parent_kind_",
+            ),
+            (
+                "SELECT id FROM media WHERE parent_id IS NULL",
+                "idx_media_parent_kind_release",
+            ),
+            (
+                "SELECT id FROM media WHERE grandparent_id = ?",
+                "idx_media_grandparent_kind_idx",
+            ),
+            (
+                "SELECT id FROM media WHERE grandparent_id IN (?, ?)",
+                "idx_media_grandparent_kind_idx",
+            ),
+            (
+                "SELECT id FROM media WHERE grandparent_id IS NULL",
+                "idx_media_kind_grandparent",
+            ),
+            (
+                "SELECT COUNT(*) FROM media WHERE kind = 'episode' AND grandparent_id = ?",
+                "idx_media_kind_grandparent",
+            ),
+        ] {
+            let plan =
+                plan_with_sampled_stats(&format!("EXPLAIN QUERY PLAN {sql}"), None)
+                    .await;
+            assert!(
+                plan.starts_with("SEARCH media USING") && plan.contains(index),
+                "{sql} must search {index}; plan: {plan}"
+            );
+            assert!(!plan.contains("SCAN"), "{sql} must not scan; plan: {plan}");
+        }
+    }
+
     /// Matching stays case-insensitive whatever the case of the stored tag
     /// and of the rule value.
     #[tokio::test]
@@ -18022,6 +18360,323 @@ mod played_filter_plan_tests {
                 .unwrap();
             assert_eq!(rows.len(), expected, "{label}");
         }
+    }
+
+    /// A library page of one kind sorted by date added (the "recently added"
+    /// rows), with the availability filter `get_by_filter` applies.
+    fn date_added_page_sql(kind: MediaKind, dir: &str) -> String {
+        let kinds = vec![kind];
+        let mut qb =
+            sqlx::QueryBuilder::new("EXPLAIN QUERY PLAN SELECT * FROM media WHERE 1=1");
+        qb.push_in("kind", &kinds);
+        push_release_date_filter(
+            &mut qb,
+            "media",
+            chrono::Utc::now().naive_utc(),
+            false,
+        );
+        qb.push(format!(
+            " ORDER BY {DATE_CREATED_ORDER_EXPR} {dir} LIMIT 16 OFFSET 0"
+        ));
+        qb.sql()
+            .to_string()
+    }
+
+    /// Every kind shares the media table, so a date-added page that reads and
+    /// sorts every row of the kind touches pages all over the table (~177k for
+    /// Movies on a large library). It must walk the kind's rows in date order
+    /// and stop after LIMIT rows.
+    #[tokio::test]
+    async fn date_added_page_walks_the_kind_index_in_order() {
+        for kind in [MediaKind::Movie, MediaKind::Series] {
+            for dir in ["DESC", "ASC"] {
+                let sql = date_added_page_sql(kind.clone(), dir);
+                let plan = plan_with_sampled_stats(&sql, None).await;
+                assert!(
+                    plan.contains("USING INDEX idx_media_kind_created_epoch (kind=?)")
+                        && !plan.contains("TEMP B-TREE FOR ORDER BY"),
+                    "a {kind} page by date added {dir} must not sort every row of \
+                     the kind; plan: {plan}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod in_progress_rule_tests {
+    use super::*;
+    use remux_sdks::remux::{
+        CollectionFilter, FilterGroup, FilterMatchMode, FilterRule,
+    };
+
+    async fn insert(
+        db: &sqlx::SqlitePool,
+        kind: MediaKind,
+        title: &str,
+        edit: impl FnOnce(&mut Media),
+    ) -> Media {
+        let id = Uuid::new_v4();
+        let mut media = Media {
+            id,
+            title: title.to_string(),
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(format!(
+                    "tt{}",
+                    id.as_u128() % 10_000_000
+                ))
+                .ok(),
+                ..Default::default()
+            },
+            kind,
+            ..Default::default()
+        };
+        edit(&mut media);
+        media
+            .save(db)
+            .await
+            .unwrap();
+        media
+    }
+
+    /// An episode of `series` in season `season`, aired `days_ago` days ago
+    /// (negative: still to air).
+    async fn episode(
+        db: &sqlx::SqlitePool,
+        series: &Media,
+        season: i64,
+        number: i64,
+        days_ago: i64,
+    ) -> Media {
+        let title = format!("{} S{season}E{number}", series.title);
+        insert(db, MediaKind::Episode, &title, |m| {
+            m.parent_id = Some(series.id);
+            m.grandparent_id = Some(series.id);
+            m.parent_idx = Some(season);
+            m.idx = Some(number);
+            m.released_at = Some(
+                (chrono::Utc::now() - chrono::Duration::days(days_ago)).naive_utc(),
+            );
+        })
+        .await
+    }
+
+    async fn progress(
+        db: &sqlx::SqlitePool,
+        user_id: Uuid,
+        media_id: Uuid,
+        play_count: i64,
+        position: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, play_count, playback_position) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(user_id)
+        .bind(media_id)
+        .bind(play_count)
+        .bind(position)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn titles(
+        db: &sqlx::SqlitePool,
+        kind: MediaKind,
+        value: bool,
+        user_id: Option<Uuid>,
+    ) -> Vec<String> {
+        let filter = CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![FilterRule::InProgress { value }],
+                match_mode: FilterMatchMode::All,
+            }],
+            match_mode: FilterMatchMode::All,
+        };
+        Media::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![kind]),
+                filter_rules: Some(filter),
+                user_id,
+                sort_by: vec![api::ItemSortBy::SortName],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|m| m.title)
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn in_progress_movies_are_the_requesting_users_resumable_ones() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mine = insert(db, MediaKind::Movie, "Mine", |_| {}).await;
+        let theirs = insert(db, MediaKind::Movie, "Theirs", |_| {}).await;
+        let finished = insert(db, MediaKind::Movie, "Finished", |_| {}).await;
+        insert(db, MediaKind::Movie, "Untouched", |_| {}).await;
+        progress(db, me, mine.id, 0, 600).await;
+        progress(db, other, theirs.id, 0, 300).await;
+        progress(db, me, finished.id, 1, 0).await;
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, true, Some(me)).await,
+            ["Mine"],
+            "another user's resume position must not show"
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, false, Some(me)).await,
+            ["Finished", "Theirs", "Untouched"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, true, Some(other)).await,
+            ["Theirs"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_series_is_in_progress_until_every_aired_episode_is_played() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
+
+        // Started: one of two aired episodes played.
+        let started = insert(db, MediaKind::Series, "Started", |_| {}).await;
+        let s1 = episode(db, &started, 1, 1, 30).await;
+        episode(db, &started, 1, 2, 20).await;
+        progress(db, me, s1.id, 1, 0).await;
+
+        // Partly watched: the only aired episode has a resume position.
+        let partly = insert(db, MediaKind::Series, "Partly", |_| {}).await;
+        let p1 = episode(db, &partly, 1, 1, 30).await;
+        progress(db, me, p1.id, 0, 900).await;
+
+        // Caught up: every aired episode played. A special and an episode
+        // that hasn't aired yet don't count.
+        let caught_up = insert(db, MediaKind::Series, "CaughtUp", |_| {}).await;
+        let c1 = episode(db, &caught_up, 1, 1, 30).await;
+        let c2 = episode(db, &caught_up, 1, 2, 20).await;
+        episode(db, &caught_up, 0, 1, 25).await;
+        episode(db, &caught_up, 1, 3, -7).await;
+        progress(db, me, c1.id, 1, 0).await;
+        progress(db, me, c2.id, 2, 0).await;
+
+        // Never started.
+        let untouched = insert(db, MediaKind::Series, "Untouched", |_| {}).await;
+        episode(db, &untouched, 1, 1, 30).await;
+
+        assert_eq!(
+            titles(db, MediaKind::Series, true, Some(me)).await,
+            ["Partly", "Started"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Series, false, Some(me)).await,
+            ["CaughtUp", "Untouched"]
+        );
+        assert!(
+            titles(db, MediaKind::Series, true, Some(other))
+                .await
+                .is_empty(),
+            "another user's progress must not show"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_user_nothing_is_in_progress() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let item = insert(db, MediaKind::Movie, "Started", |_| {}).await;
+        progress(db, Uuid::new_v4(), item.id, 0, 600).await;
+
+        assert!(
+            titles(db, MediaKind::Movie, true, None)
+                .await
+                .is_empty()
+        );
+        assert_eq!(titles(db, MediaKind::Movie, false, None).await, ["Started"]);
+    }
+
+    /// The rule starts from the user's own state rows and only looks up
+    /// episodes of the series they started, never scanning every episode.
+    /// The statistics are the sampled ones `PRAGMA optimize` writes for a
+    /// library where dated episodes dominate (`analysis_limit` 400): with
+    /// them the planner prefers `idx_media_kind_released_at` for the
+    /// unplayed check unless the air date is kept out of index selection.
+    #[tokio::test]
+    async fn in_progress_rule_starts_from_the_users_state() {
+        use sqlx::Row;
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        // 200 series of 100 aired episodes each.
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 199) \
+             INSERT INTO media (id, title, kind, created_at, updated_at) \
+             SELECT 's' || i, 'S' || i, 'series', '2020-01-01', '2020-01-01' FROM n",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 19999) \
+             INSERT INTO media (id, title, kind, created_at, updated_at, grandparent_id, \
+               parent_id, parent_idx, idx, released_at) \
+             SELECT 'e' || i, 'E' || i, 'episode', '2020-01-01', '2020-01-01', \
+               's' || (i / 100), 's' || (i / 100), 1 + (i % 100) / 10, i % 10, \
+               datetime('2000-01-01', '+' || ((i * 7919) % 9000) || ' days') FROM n",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA analysis_limit = 400")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("ANALYZE")
+            .execute(&db)
+            .await
+            .unwrap();
+        let sql = in_progress_sql(&Uuid::new_v4());
+        let plan = sqlx::query(&format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM media WHERE kind = 'series' AND {sql}"
+        ))
+        .fetch_all(&db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<String, _>(3))
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(plan.contains("idx_ums_user_play_state"), "{plan}");
+        assert!(plan.contains("idx_media_kind_grandparent"), "{plan}");
+        assert!(!plan.contains("idx_media_kind_released_at"), "{plan}");
+        assert!(
+            !plan
+                .lines()
+                .any(|l| l.trim_start_matches(['|', '-', '`', ' ']) == "SCAN unplayed"),
+            "{plan}"
+        );
     }
 }
 
@@ -18097,6 +18752,242 @@ mod trailer_tests {
         assert_eq!(description, None);
         assert_eq!(runtime, None);
         assert_eq!(country.as_deref(), Some("US"));
+    }
+
+    /// Logs every row written to the tables a metadata refresh touches.
+    async fn log_writes(db: &SqlitePool) {
+        sqlx::query("CREATE TABLE write_log (tbl TEXT NOT NULL)")
+            .execute(db)
+            .await
+            .unwrap();
+        for tbl in [
+            "media",
+            "media_images",
+            "media_translations",
+            "media_relations",
+            "media_tags",
+        ] {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                sqlx::query(&format!(
+                    "CREATE TRIGGER log_{tbl}_{op} AFTER {op} ON {tbl} \
+                     BEGIN INSERT INTO write_log VALUES ('{op} {tbl}'); END"
+                ))
+                .execute(db)
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    async fn logged_writes(db: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT tbl FROM write_log")
+            .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    async fn updated_and_refreshed_at(
+        db: &SqlitePool,
+        id: Uuid,
+    ) -> (NaiveDateTime, Option<NaiveDateTime>) {
+        sqlx::query_as("SELECT updated_at, refreshed_at FROM media WHERE id = ?")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// An item with a row in every table a refresh writes.
+    fn refreshed_movie() -> (Media, Media, MediaRelation) {
+        let mut item =
+            movie(Some(vec![direct("https://cdn.example/a.mp4", "A 1080p")]));
+        item.description = NonEmptyString::try_new("A dream.".to_string()).ok();
+        item.runtime = Some(8880);
+        item.refreshed_at = Some(Utc::now().naive_utc() - Duration::days(1));
+        item.cleared = vec![ClearedField::Country];
+        item.tags = vec!["provider:example".into()];
+        item.images
+            .primary
+            .push(MediaImage {
+                id: Uuid::new_v4(),
+                media_id: item.id,
+                image_type: ImageKind::Primary.to_string(),
+                image_index: 0,
+                path: "https://img.example/poster.jpg".into(),
+                width: None,
+                height: None,
+            });
+        item.translations = vec![crate::db::TranslatedText {
+            language: "es"
+                .parse()
+                .unwrap(),
+            title: Some("El origen".into()),
+            description: Some("Un sueño.".into()),
+            primary_image: None,
+        }];
+        let person = Media {
+            title: "Leonardo DiCaprio".into(),
+            kind: MediaKind::Person,
+            ..Default::default()
+        };
+        let relation = MediaRelation {
+            left_media_id: item.id,
+            right_media_id: person.id,
+            weight: Some(0),
+            role: Some(RelationRole::Actor),
+            character: Some("Cobb".into()),
+            ..Default::default()
+        };
+        (item, person, relation)
+    }
+
+    async fn save_refreshed(
+        ctx: &crate::AppContext,
+        items: &[Media],
+        relation: &MediaRelation,
+    ) {
+        Media::upsert(&ctx.db, items)
+            .await
+            .unwrap();
+        MediaRelation::upsert(&ctx.db, std::slice::from_ref(relation))
+            .await
+            .unwrap();
+        crate::addons::save_pending_tags(ctx, items).await;
+    }
+
+    /// Saving an item again with the same metadata writes no row, so a
+    /// refresh that finds nothing new costs no disk writes.
+    #[tokio::test]
+    async fn upsert_of_unchanged_item_writes_nothing() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let db = &ctx.db;
+
+        let (item, person, relation) = refreshed_movie();
+        let items = [item.clone(), person];
+        save_refreshed(ctx, &items, &relation).await;
+        let before = updated_and_refreshed_at(db, item.id).await;
+
+        log_writes(db).await;
+        save_refreshed(ctx, &items, &relation).await;
+
+        assert_eq!(logged_writes(db).await, Vec::<String>::new());
+        assert_eq!(updated_and_refreshed_at(db, item.id).await, before);
+    }
+
+    /// A real change is still written and moves updated_at; a refresh
+    /// that only moves refreshed_at writes it and leaves updated_at.
+    #[tokio::test]
+    async fn upsert_writes_real_changes() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let db = &ctx.db;
+
+        let (mut item, person, mut relation) = refreshed_movie();
+        save_refreshed(ctx, &[item.clone(), person.clone()], &relation).await;
+        let (updated, _) = updated_and_refreshed_at(db, item.id).await;
+
+        let refreshed = Utc::now().naive_utc();
+        item.refreshed_at = Some(refreshed);
+        Media::upsert(db, &[item.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            updated_and_refreshed_at(db, item.id).await,
+            (updated, Some(refreshed))
+        );
+
+        log_writes(db).await;
+        item.description = NonEmptyString::try_new("A heist.".to_string()).ok();
+        item.translations[0].title = Some("Origen".into());
+        item.tags = vec!["provider:other".into()];
+        relation.character = Some("Dom Cobb".into());
+        save_refreshed(ctx, &[item.clone(), person], &relation).await;
+        let mut writes = logged_writes(db).await;
+        writes.sort();
+        assert_eq!(
+            writes,
+            [
+                "DELETE media_tags",
+                "INSERT media_tags",
+                "UPDATE media",
+                "UPDATE media_relations",
+                "UPDATE media_translations",
+            ]
+        );
+
+        let (description, now_updated): (Option<String>, NaiveDateTime) =
+            sqlx::query_as("SELECT description, updated_at FROM media WHERE id = ?")
+                .bind(item.id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(description.as_deref(), Some("A heist."));
+        assert!(now_updated > updated);
+
+        // Clearing a field that holds a value is a change too.
+        item.description = None;
+        item.cleared = vec![ClearedField::Description];
+        Media::upsert(db, &[item.clone()])
+            .await
+            .unwrap();
+        let (description, cleared_updated): (Option<String>, NaiveDateTime) =
+            sqlx::query_as("SELECT description, updated_at FROM media WHERE id = ?")
+                .bind(item.id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(description, None);
+        assert!(cleared_updated > now_updated);
+    }
+
+    /// updated_at is the fetch stamp of stream and live TV rows (rows it
+    /// doesn't move are pruned as stale), so those are written every time.
+    #[tokio::test]
+    async fn upsert_always_stamps_live_tv_and_stream_rows() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let channel = Media {
+            title: "News".into(),
+            kind: MediaKind::TvChannel,
+            ..Default::default()
+        };
+        let stream = Media {
+            title: "1080p".into(),
+            kind: MediaKind::Stream,
+            ..Default::default()
+        };
+        let rows = [channel.clone(), stream.clone()];
+        Media::upsert(db, &rows)
+            .await
+            .unwrap();
+        let channel_before = updated_and_refreshed_at(db, channel.id).await;
+        let stream_before = updated_and_refreshed_at(db, stream.id).await;
+
+        Media::upsert(db, &rows)
+            .await
+            .unwrap();
+        assert!(
+            updated_and_refreshed_at(db, channel.id)
+                .await
+                .0
+                > channel_before.0
+        );
+        assert!(
+            updated_and_refreshed_at(db, stream.id)
+                .await
+                .0
+                > stream_before.0
+        );
     }
 
     async fn trailer_urls(db: &SqlitePool, owner: &Uuid) -> Vec<String> {
@@ -18303,6 +19194,523 @@ mod trailer_tests {
                 .unwrap()
                 .trailers,
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod collection_cover_tag_tests {
+    use super::*;
+
+    async fn cover_tag(db: &SqlitePool, id: Uuid) -> Option<String> {
+        let media = Media::get_by_id(db, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::api::models::db_media_to_item(
+            media,
+            false,
+            &crate::db::Translations::none(),
+        )
+        .image_tags
+        .and_then(|tags| tags.primary)
+    }
+
+    /// Back-date `updated_at`, so a touch within the same second still
+    /// gives a new tag.
+    async fn age(db: &SqlitePool, id: Uuid) {
+        sqlx::query("UPDATE media SET updated_at = '2020-01-01 00:00:00' WHERE id = ?")
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    fn catalog_member(collection: Uuid, member: Uuid, weight: i64) -> MediaRelation {
+        MediaRelation {
+            relation_id: Uuid::new_v5(&collection, member.as_bytes()),
+            left_media_id: collection,
+            right_media_id: member,
+            weight: Some(weight),
+            role: Some(RelationRole::Catalog),
+            character: None,
+        }
+    }
+
+    /// The generated cover's tag follows the members: adding, reordering
+    /// or removing one changes it, an upsert of the same members doesn't.
+    #[tokio::test]
+    async fn generated_cover_tag_follows_members() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let mut collection = Media {
+            id: Uuid::new_v4(),
+            title: "Catalog".to_string(),
+            kind: MediaKind::Collection,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        let mut members = Vec::new();
+        for (title, imdb) in [("One", "tt7101"), ("Two", "tt7102")] {
+            let external_ids = ExternalIds {
+                imdb: Some(NonEmptyString::try_new(imdb.to_string()).unwrap()),
+                ..Default::default()
+            };
+            let mut movie = Media {
+                id: Uuid::from(&crate::db::MediaIdRaw {
+                    kind: MediaKind::Movie,
+                    external_ids: external_ids.clone(),
+                    season: None,
+                    episode: None,
+                }),
+                title: title.to_string(),
+                kind: MediaKind::Movie,
+                external_ids,
+                ..Default::default()
+            };
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            members.push(movie.id);
+        }
+
+        age(db, collection.id).await;
+        let empty = cover_tag(db, collection.id).await;
+        assert!(empty.is_some(), "a collection without an image has a tag");
+
+        MediaRelation::upsert(db, &[catalog_member(collection.id, members[0], 0)])
+            .await
+            .unwrap();
+        let one = cover_tag(db, collection.id).await;
+        assert_ne!(one, empty, "adding a member changes the tag");
+
+        age(db, collection.id).await;
+        let aged = cover_tag(db, collection.id).await;
+        MediaRelation::upsert(db, &[catalog_member(collection.id, members[0], 0)])
+            .await
+            .unwrap();
+        assert_eq!(
+            cover_tag(db, collection.id).await,
+            aged,
+            "the same members keep the tag"
+        );
+
+        MediaRelation::upsert(db, &[catalog_member(collection.id, members[0], 1)])
+            .await
+            .unwrap();
+        let reordered = cover_tag(db, collection.id).await;
+        assert_ne!(reordered, aged, "reordering a member changes the tag");
+
+        age(db, collection.id).await;
+        let aged = cover_tag(db, collection.id).await;
+        sqlx::query(
+            "DELETE FROM media_relations WHERE left_media_id = ? AND right_media_id = ?",
+        )
+        .bind(collection.id)
+        .bind(members[0])
+        .execute(db)
+        .await
+        .unwrap();
+        assert_ne!(
+            cover_tag(db, collection.id).await,
+            aged,
+            "removing a member changes the tag"
+        );
+
+        MediaRelation::add_collection_items(db, &collection.id, &[members[1]])
+            .await
+            .unwrap();
+        age(db, collection.id).await;
+        let aged = cover_tag(db, collection.id).await;
+        sqlx::query("DELETE FROM media WHERE id = ?")
+            .bind(members[1])
+            .execute(db)
+            .await
+            .unwrap();
+        assert_ne!(
+            cover_tag(db, collection.id).await,
+            aged,
+            "deleting a member's item changes the tag"
+        );
+    }
+}
+
+#[cfg(test)]
+mod metadata_rule_tests {
+    use super::*;
+    use remux_sdks::remux::{
+        CollectionFilter, FilterGroup, FilterMatchMode, FilterRule, NumericOp, SetOp,
+    };
+
+    async fn insert(
+        db: &sqlx::SqlitePool,
+        kind: MediaKind,
+        title: &str,
+        edit: impl FnOnce(&mut Media),
+    ) -> Media {
+        let id = Uuid::new_v4();
+        let mut media = Media {
+            id,
+            title: title.to_string(),
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(format!(
+                    "tt{}",
+                    id.as_u128() % 10_000_000
+                ))
+                .ok(),
+                ..Default::default()
+            },
+            kind,
+            ..Default::default()
+        };
+        edit(&mut media);
+        media
+            .save(db)
+            .await
+            .unwrap();
+        media
+    }
+
+    async fn titles(
+        db: &sqlx::SqlitePool,
+        kind: MediaKind,
+        rules: Vec<FilterRule>,
+    ) -> Vec<String> {
+        let filter = CollectionFilter {
+            groups: vec![FilterGroup {
+                rules,
+                match_mode: FilterMatchMode::All,
+            }],
+            match_mode: FilterMatchMode::All,
+        };
+        Media::get_by_filter(
+            db,
+            &MediaFilter {
+                kind: Some(vec![kind]),
+                filter_rules: Some(filter),
+                sort_by: vec![api::ItemSortBy::SortName],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|m| m.title)
+        .collect()
+    }
+
+    async fn plan(db: &sqlx::SqlitePool, rule: FilterRule) -> String {
+        use sqlx::Row;
+        let (sql, _) = filter_rule_to_sql(&rule, None, false).unwrap();
+        sqlx::query(&format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM media WHERE {sql}"
+        ))
+        .fetch_all(db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<String, _>(3))
+        .collect::<Vec<_>>()
+        .join(" | ")
+    }
+
+    #[tokio::test]
+    async fn runtime_rule_compares_whole_minutes() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for (title, minutes) in [
+            ("Short", Some(85)),
+            ("Exact", Some(90)),
+            ("Long", Some(120)),
+        ] {
+            insert(db, MediaKind::Movie, title, |m| {
+                m.runtime = minutes.map(|v| v * 60)
+            })
+            .await;
+        }
+        insert(db, MediaKind::Movie, "Unknown", |_| {}).await;
+        let runtime = |op| vec![FilterRule::Runtime { op, value: 90 }];
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::Lte)).await,
+            ["Exact", "Short"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::Lt)).await,
+            ["Short"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::Gte)).await,
+            ["Exact", "Long"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::Eq)).await,
+            ["Exact"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, runtime(NumericOp::NotEq)).await,
+            ["Long", "Short"],
+            "an item without a runtime never matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn rating_rules_take_inclusive_bounds() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        insert(db, MediaKind::Movie, "Below", |m| {
+            m.rating_audience = Some(6.9)
+        })
+        .await;
+        insert(db, MediaKind::Movie, "AtSeven", |m| {
+            m.rating_audience = Some(7.0)
+        })
+        .await;
+        let rating = |op| vec![FilterRule::RatingAudience { op, value: 7.0 }];
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, rating(NumericOp::Gte)).await,
+            ["AtSeven"]
+        );
+        assert!(
+            titles(db, MediaKind::Movie, rating(NumericOp::Gt))
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, rating(NumericOp::Lte)).await,
+            ["AtSeven", "Below"]
+        );
+    }
+
+    #[tokio::test]
+    async fn popularity_rule_reads_the_stored_score() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for (title, score) in [("Niche", 10.0), ("Middle", 50.0), ("Hit", 80.0)] {
+            let item = insert(db, MediaKind::Movie, title, |_| {}).await;
+            sqlx::query(
+                "INSERT INTO media_metrics (media_id, popularity_all_time, synced_at) \
+                 VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+            )
+            .bind(item.id)
+            .bind(score)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        insert(db, MediaKind::Movie, "Unscored", |_| {}).await;
+        let popularity = |op| vec![FilterRule::Popularity { op, value: 50.0 }];
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, popularity(NumericOp::Gte)).await,
+            ["Hit", "Middle"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, popularity(NumericOp::Lt)).await,
+            ["Niche"],
+            "an item without a score never matches"
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, popularity(NumericOp::NotEq)).await,
+            ["Hit", "Niche"],
+            "an item without a score doesn't match a negated rule either"
+        );
+    }
+
+    #[tokio::test]
+    async fn date_added_rule_counts_days_since_the_item_was_added() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        for (title, days) in [("Fresh", 2), ("Old", 40)] {
+            let item = insert(db, MediaKind::Movie, title, |_| {}).await;
+            sqlx::query(
+                "UPDATE media SET created_at = datetime('now', ?2) WHERE id = ?1",
+            )
+            .bind(item.id)
+            .bind(format!("-{days} days"))
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        let added = |op| vec![FilterRule::DateAdded { op, value: 30 }];
+
+        assert_eq!(
+            titles(db, MediaKind::Movie, added(NumericOp::Lt)).await,
+            ["Fresh"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Movie, added(NumericOp::Gt)).await,
+            ["Old"]
+        );
+        assert_eq!(
+            titles(
+                db,
+                MediaKind::Movie,
+                vec![FilterRule::DateAdded {
+                    op: NumericOp::Eq,
+                    value: 2,
+                }]
+            )
+            .await,
+            ["Fresh"]
+        );
+    }
+
+    #[tokio::test]
+    async fn series_status_and_season_count_find_finished_miniseries() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let mini = insert(db, MediaKind::Series, "Mini", |m| {
+            m.status = Some(MediaStatus::Ended)
+        })
+        .await;
+        let long = insert(db, MediaKind::Series, "Long", |m| {
+            m.status = Some(MediaStatus::Ended)
+        })
+        .await;
+        let running = insert(db, MediaKind::Series, "Running", |m| {
+            m.status = Some(MediaStatus::Continuing)
+        })
+        .await;
+        insert(db, MediaKind::Series, "Unknown", |_| {}).await;
+        // Specials (season 0) don't count as a season.
+        for (series, seasons) in
+            [(&mini, &[0, 1][..]), (&long, &[1, 2, 3]), (&running, &[1])]
+        {
+            for n in seasons {
+                insert(
+                    db,
+                    MediaKind::Season,
+                    &format!("{} S{n}", series.title),
+                    |m| {
+                        m.parent_id = Some(series.id);
+                        m.grandparent_id = Some(series.id);
+                        m.idx = Some(*n);
+                    },
+                )
+                .await;
+            }
+        }
+        let status = |op, value: &str| FilterRule::SeriesStatus {
+            op,
+            values: vec![value.to_string()],
+        };
+        let seasons = |op, value| FilterRule::SeasonCount { op, value };
+
+        assert_eq!(
+            titles(db, MediaKind::Series, vec![status(SetOp::Is, "Ended")]).await,
+            ["Long", "Mini"]
+        );
+        assert_eq!(
+            titles(db, MediaKind::Series, vec![status(SetOp::IsNot, "ended")]).await,
+            ["Running"],
+            "a series without a status never matches"
+        );
+        assert_eq!(
+            titles(db, MediaKind::Series, vec![seasons(NumericOp::Gt, 1)]).await,
+            ["Long"]
+        );
+        assert_eq!(
+            titles(
+                db,
+                MediaKind::Series,
+                vec![status(SetOp::Is, "ended"), seasons(NumericOp::Eq, 1)]
+            )
+            .await,
+            ["Mini"]
+        );
+        insert(db, MediaKind::Movie, "Film", |_| {}).await;
+        assert!(
+            titles(db, MediaKind::Movie, vec![seasons(NumericOp::Lte, 1)])
+                .await
+                .is_empty(),
+            "an item without seasons never matches"
+        );
+        assert!(
+            titles(db, MediaKind::Movie, vec![seasons(NumericOp::NotEq, 1)])
+                .await
+                .is_empty(),
+            "nor does it match a negated rule"
+        );
+        assert_eq!(
+            titles(db, MediaKind::Series, vec![seasons(NumericOp::NotEq, 1)]).await,
+            ["Long", "Unknown"]
+        );
+    }
+
+    /// The date and popularity rules seek their index instead of computing a
+    /// value for every media row.
+    #[tokio::test]
+    async fn date_added_and_popularity_rules_use_their_indexes() {
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        let added = plan(
+            &db,
+            FilterRule::DateAdded {
+                op: NumericOp::Lt,
+                value: 7,
+            },
+        )
+        .await;
+        assert!(added.contains("idx_media_created_epoch"), "{added}");
+        let popular = plan(
+            &db,
+            FilterRule::Popularity {
+                op: NumericOp::Gte,
+                value: 50.0,
+            },
+        )
+        .await;
+        assert!(
+            popular.contains("idx_media_metrics_popularity_all_time"),
+            "{popular}"
+        );
+        let seasons = plan(
+            &db,
+            FilterRule::SeasonCount {
+                op: NumericOp::Eq,
+                value: 1,
+            },
+        )
+        .await;
+        assert!(
+            seasons.contains("USING COVERING INDEX idx_media_parent"),
+            "{seasons}"
         );
     }
 }
