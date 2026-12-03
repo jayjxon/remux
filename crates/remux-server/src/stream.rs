@@ -1290,23 +1290,6 @@ mod tests {
         );
     }
 
-    /// A stream whose upstream needs headers is not something a client can
-    /// open itself: the headers are ours to send, so it must stay on the relay
-    /// and must never be the target of an `http_redirect_stream` 302.
-    #[test]
-    fn a_stream_that_needs_request_headers_is_not_client_reachable() {
-        let descriptor = StreamDescriptor::Http {
-            url: "https://cdn.example.com/movie.mp4".into(),
-            request_headers: [(
-                "Referer".to_string(),
-                "https://example.com/".to_string(),
-            )]
-            .into(),
-            response_headers: Default::default(),
-        };
-        assert_eq!(descriptor.client_reachable_url(), None);
-    }
-
     /// `notWebReady` means the addon itself says the URL is not for a client:
     /// it may need a proxy, headers or a referer. Such a stream must stay on
     /// the relay even when its host is public and it names an `.m3u8`.
@@ -1319,6 +1302,31 @@ mod tests {
         };
         assert_eq!(info.client_reachable_url(), None);
         assert_eq!(info.passthrough_hls_url(), None);
+    }
+
+    /// A client can't send the headers an addon asks for, so a stream that
+    /// needs them stays on the relay even on a public host.
+    #[test]
+    fn a_stream_that_needs_request_headers_is_not_client_reachable() {
+        let url = "https://cdn.example.com/movie.mp4";
+        let plain = StreamInfo {
+            descriptor: StreamDescriptor::http(url),
+            ..Default::default()
+        };
+        assert_eq!(plain.client_reachable_url(), Some(url));
+        let with_headers = StreamInfo {
+            descriptor: StreamDescriptor::Http {
+                url: url.into(),
+                request_headers: [(
+                    "Referer".to_string(),
+                    "https://addon.example.com/".to_string(),
+                )]
+                .into(),
+                response_headers: Default::default(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(with_headers.client_reachable_url(), None);
     }
 
     /// A stream that asks for headers must hand them to ffprobe too; without

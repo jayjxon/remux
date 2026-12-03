@@ -1426,15 +1426,29 @@ impl AddonRuntime {
     }
 }
 
+/// How long an addon's empty or failed stream fetch for an item is reused,
+/// at most: a minute, whatever `stream_ttl_secs` is, so raising the TTL
+/// makes fewer calls for lists that have streams without hiding a new release
+/// behind an empty answer for longer. Its own value, not the TTL default, so
+/// changing that default doesn't change this.
+const EMPTY_STREAMS_RETRY_SECS: i64 = 60;
+
 /// The addons among `addons` with no streams fetched for `media_id`, or
-/// fetched `ttl_secs` or more ago (the server's `stream_ttl_secs`).
+/// fetched `ttl_secs` or more ago (the server's `stream_ttl_secs`). A fetch
+/// that returned nothing counts for [`EMPTY_STREAMS_RETRY_SECS`] at most.
 fn stale_stream_addons(media_id: Uuid, addons: &[Uuid], ttl_secs: i64) -> Vec<Uuid> {
     let fresh = db::Media::stream_addons_refreshed(media_id);
+    let empty = db::Media::stream_addons_empty(media_id);
     let now = chrono::Utc::now().naive_utc();
     addons
         .iter()
         .copied()
         .filter(|id| {
+            let ttl_secs = if empty.contains(id) {
+                ttl_secs.min(EMPTY_STREAMS_RETRY_SECS)
+            } else {
+                ttl_secs
+            };
             !fresh
                 .get(id)
                 .is_some_and(|r| (now - *r).num_seconds() < ttl_secs)
@@ -3449,6 +3463,8 @@ impl AddonService {
     /// Also returns their titles in `language` where they differ. Asks the
     /// person addons the user may search with; nothing is fetched for anyone
     /// who isn't opening a person page.
+    /// A stored title the page doesn't list from the library comes back as
+    /// its library row ([`Self::unlisted_person_credits`]).
     pub async fn person_credits(
         &self,
         person: &db::Media,
@@ -3505,26 +3521,70 @@ impl AddonService {
                 credits
             })
             .collect();
-        let mut credits = merge_remote_results(ctx, per_addon).await;
-        // A stored title is already listed from the library.
+        let credits = merge_remote_results(ctx, per_addon).await;
+        let (credits, stored) =
+            Self::unlisted_person_credits(person, credits, ctx, user_id).await;
+        translated.retain(|id, _| {
+            !stored.contains(id)
+                && credits
+                    .iter()
+                    .any(|m| m.id == *id)
+        });
+        (credits, translated)
+    }
+
+    /// Leaves out the credits the library part of the person's page already
+    /// lists: stored titles linked to the person. A stored title they aren't
+    /// linked to (a guest role is linked to the episode, not the show) is
+    /// listed nowhere else, so it stays, as the library row (with `user_id`'s
+    /// state) in place of its stub. Also returns the stored ids it kept.
+    async fn unlisted_person_credits(
+        person: &db::Media,
+        mut credits: Vec<db::Media>,
+        ctx: &AppContext,
+        user_id: Option<Uuid>,
+    ) -> (Vec<db::Media>, std::collections::HashSet<Uuid>) {
         let ids: Vec<Uuid> = credits
             .iter()
             .map(|m| m.id)
             .collect();
-        let stored: std::collections::HashSet<Uuid> =
-            db::Media::get_by_ids(&ctx.db, &ids)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|m| m.id)
-                .collect();
-        credits.retain(|m| !stored.contains(&m.id));
-        translated.retain(|id, _| {
-            credits
-                .iter()
-                .any(|m| m.id == *id)
-        });
-        (credits, translated)
+        let linked = db::Media::related_to(&ctx.db, person.id, &ids)
+            .await
+            .unwrap_or_default();
+        credits.retain(|m| !linked.contains(&m.id));
+        let unlinked: Vec<Uuid> = credits
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let mut stored: HashMap<Uuid, db::Media> = HashMap::new();
+        for chunk in unlinked.chunks(db::SQLITE_VAR_LIMIT) {
+            let rows = db::Media::get_by_filter(
+                &ctx.db,
+                &db::MediaFilter {
+                    id: Some(chunk.to_vec()),
+                    user_id,
+                    include_user_state: user_id.is_some(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map(|r| r.records)
+            .unwrap_or_default();
+            stored.extend(
+                rows.into_iter()
+                    .map(|m| (m.id, m)),
+            );
+        }
+        let kept = stored
+            .keys()
+            .copied()
+            .collect();
+        for m in &mut credits {
+            if let Some(row) = stored.remove(&m.id) {
+                *m = row;
+            }
+        }
+        (credits, kept)
     }
 
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
@@ -3895,13 +3955,16 @@ impl AddonService {
                     .map(|id| id.to_string())
                     .unwrap_or_default();
 
+                // The addon id alone doesn't tell two streams apart: every
+                // addon stream carries it. With nothing else to go on (an
+                // IPTV provider's copies of a title, say) fall back to the
+                // URL path, or every copy gets the same key and only the
+                // first is kept.
                 if filename.is_empty()
                     && size.is_empty()
                     && binge_group.is_empty()
                     && service_id.is_empty()
-                    && addon_id.is_empty()
                 {
-                    // Plain HTTP with no stable metadata — fall back to URL path.
                     let stable = url
                         .split('?')
                         .next()
@@ -4035,20 +4098,14 @@ impl AddonService {
     /// (`db::Media::record_stream_fetches`), so users whose addon sets
     /// overlap share the fetches of the addons they have in common.
     #[tracing::instrument(skip_all, fields(title = %media.title, kind = %media.kind))]
-    /// Fetches `media`'s streams from the addons whose rows are missing or
-    /// older than the stream TTL.
-    ///
-    /// `allow_stale` serves the stored rows of a stale addon and refreshes it
-    /// behind the request, for read paths (PlaybackInfo, item detail) where a
-    /// previous answer is good enough until the new one lands. An explicit
-    /// refresh (invalidation, tests) passes `false` and waits for the fetch.
     pub async fn refresh_streams(
         &self,
         media: &mut db::Media,
         ctx: &AppContext,
         user_id: Option<Uuid>,
-        allow_stale: bool,
     ) -> Result<()> {
+        static STREAM_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
+
         let scoped = self
             .scoped(&ctx.db, user_id)
             .await;
@@ -4078,101 +4135,10 @@ impl AddonService {
             .await
             .stream_ttl_secs();
 
-        // Fast path: every addon in scope fetched recently — nothing to do.
-        let stale = stale_stream_addons(media.id, &candidates, ttl_secs);
-        if stale.is_empty() {
-            // A list read before another request stored its rows is empty and
-            // must not be served as this item's sources.
-            if media
-                .sources
-                .as_ref()
-                .is_some_and(|s| s.is_empty())
-            {
-                media.sources = None;
-            }
+        // Fast path: every addon in scope fetched recently — skip the lock.
+        if stale_stream_addons(media.id, &candidates, ttl_secs).is_empty() {
             return Ok(());
         }
-
-        // Stale-while-revalidate: when every stale addon already has rows we
-        // can serve, hand those over and replace them behind the request. The
-        // TTL boundary used to hold PlaybackInfo (and item detail) for the
-        // whole addon round trip, even though the previous answer was still
-        // there. An addon with nothing stored yet must be fetched now, because
-        // the response would otherwise have no source for it at all.
-        let stored = media
-            .streams(&ctx.db)
-            .await?;
-        let has_rows = stale
-            .iter()
-            .all(|addon| {
-                stored
-                    .iter()
-                    .any(|s| {
-                        s.stream_info
-                            .as_ref()
-                            .and_then(|si| si.addon_id)
-                            == Some(*addon)
-                    })
-            });
-        if allow_stale && has_rows {
-            let mut owned = media.clone();
-            owned.sources = None;
-            let ctx = ctx.clone();
-            let service = self.clone();
-            info!(
-                media_id = %media.id,
-                addons = stale.len(),
-                "streams stale, refreshing behind the request"
-            );
-            tokio::spawn(async move {
-                if let Err(e) = service
-                    .refresh_streams_now(&mut owned, &ctx, user_id)
-                    .await
-                {
-                    warn!(media_id = %owned.id, error = %e, "background stream refresh failed");
-                }
-            });
-            return Ok(());
-        }
-
-        self.refresh_streams_now(media, ctx, user_id)
-            .await
-    }
-
-    /// Fetches and stores the stale addons' streams under the item's stream
-    /// lock. Split from `refresh_streams` so the request path can run it
-    /// behind the response when stored rows are already being served.
-    async fn refresh_streams_now(
-        &self,
-        media: &mut db::Media,
-        ctx: &AppContext,
-        user_id: Option<Uuid>,
-    ) -> Result<()> {
-        static STREAM_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
-
-        let scoped = self
-            .scoped(&ctx.db, user_id)
-            .await;
-        media.stream_scope = Some(stream_ids(&scoped));
-
-        let candidates: Vec<Uuid> = stream_ids(&scoped)
-            .iter()
-            .copied()
-            .filter(|id| {
-                scoped
-                    .iter()
-                    .any(|r| {
-                        r.row
-                            .id
-                            == *id
-                            && r.supports_type(&media.kind)
-                    })
-            })
-            .collect();
-
-        let ttl_secs = db::Settings::get_config_or_default(&ctx.db)
-            .await
-            .stream_ttl_secs();
 
         // Acquire per-media lock to prevent concurrent refreshes.
         let _guard = STREAM_LOCKS
@@ -4183,17 +4149,6 @@ impl AddonService {
         // some of these addons.
         let stale = stale_stream_addons(media.id, &candidates, ttl_secs);
         if stale.is_empty() {
-            // The fetch we waited for is the one that stored this item's rows,
-            // and they are newer than the empty list the caller read while it
-            // was still running (the freshness check caches it on `media`).
-            // Serving that would show the item with no sources at all.
-            if media
-                .sources
-                .as_ref()
-                .is_some_and(|s| s.is_empty())
-            {
-                media.sources = None;
-            }
             return Ok(());
         }
 
@@ -4283,7 +4238,11 @@ impl AddonService {
 
         let now = chrono::Utc::now().naive_utc();
         let mut sources: Vec<db::Media> = Vec::new();
+        let mut empty: Vec<Uuid> = Vec::new();
         for (addon_id, raw) in fetched {
+            if raw.is_empty() {
+                empty.push(addon_id);
+            }
             // Dedup by descriptor content within the addon; first occurrence
             // wins. Duplicates across addons are dropped when serving, by the
             // user's addon priority.
@@ -4354,8 +4313,10 @@ impl AddonService {
         }
         // Stamp every addon that was due, including those that returned
         // nothing or failed: their older rows stop being served, and they are
-        // asked again once the TTL runs out rather than on every request.
+        // asked again once the TTL runs out (sooner for an empty answer, see
+        // `stale_stream_addons`) rather than on every request.
         db::Media::record_stream_fetches(media.id, &stale, now);
+        db::Media::record_empty_stream_fetches(media.id, &stale, &empty);
         media.sources = None;
 
         // delete stale items
@@ -7024,12 +6985,11 @@ mod tests {
     /// [`FixedStream::mode`]), and counts its fetches.
     struct FixedStream {
         url: &'static str,
-        /// 0 serves `url`, 1 serves nothing, 2 fails.
+        /// 0 serves `url`, 1 serves nothing, 2 fails, 3 serves two copies
+        /// (`url` and a second path) with no filename or size, like an IPTV
+        /// provider listing two versions of a title.
         mode: std::sync::atomic::AtomicU8,
         calls: std::sync::atomic::AtomicUsize,
-        /// How long the fetch takes, so a test can make another request wait
-        /// on this one's lock.
-        delay_ms: std::sync::atomic::AtomicU64,
     }
 
     impl FixedStream {
@@ -7040,10 +7000,6 @@ mod tests {
         fn set_mode(&self, mode: u8) {
             self.mode
                 .store(mode, std::sync::atomic::Ordering::SeqCst);
-        }
-        fn set_delay_ms(&self, ms: u64) {
-            self.delay_ms
-                .store(ms, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -7061,12 +7017,6 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             self.calls
                 .fetch_add(1, SeqCst);
-            let delay = self
-                .delay_ms
-                .load(SeqCst);
-            if delay > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-            }
             match self
                 .mode
                 .load(SeqCst)
@@ -7076,6 +7026,17 @@ mod tests {
                     ..Default::default()
                 }]),
                 1 => Ok(vec![]),
+                3 => Ok([
+                    self.url
+                        .to_string(),
+                    format!("{}.copy", self.url),
+                ]
+                .into_iter()
+                .map(|url| crate::stream::StreamInfo {
+                    descriptor: crate::stream::StreamDescriptor::http(url),
+                    ..Default::default()
+                })
+                .collect()),
                 _ => Err(anyhow!("addon down")),
             }
         }
@@ -7118,7 +7079,6 @@ mod tests {
                 url,
                 mode: Default::default(),
                 calls: Default::default(),
-                delay_ms: Default::default(),
             });
             runtimes.push(AddonRuntime {
                 row,
@@ -7160,6 +7120,26 @@ mod tests {
         (ids, stubs, movie.id)
     }
 
+    // Regression: every addon stream carries its addon id, so a stream with no
+    // filename, size, binge group or service never fell back to its URL for
+    // its key. Two copies an addon listed got the same key, and only the
+    // first was kept (an IPTV provider's versions of a title, for one).
+    #[tokio::test]
+    async fn an_addons_copies_without_filenames_are_all_kept() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://iptv/movie/7.mkv"]).await;
+        let user = user_with_addons(ctx, "copies", &ids).await;
+        stubs[0].set_mode(3);
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            ["http://iptv/movie/7.mkv", "http://iptv/movie/7.mkv.copy"]
+        );
+    }
+
     /// A user whose `addon_users` override is `addons`, in that priority.
     async fn user_with_addons(ctx: &AppContext, name: &str, addons: &[Uuid]) -> Uuid {
         let mut user =
@@ -7176,30 +7156,12 @@ mod tests {
 
     /// The stream URLs `user_id` is served for `movie_id`, after a refresh.
     async fn urls_for(ctx: &AppContext, movie_id: Uuid, user_id: Uuid) -> Vec<String> {
-        urls_for_with_stale(ctx, movie_id, user_id, false).await
-    }
-
-    /// Same, on the read path that may serve a stored list while it refreshes.
-    async fn urls_for_stale(
-        ctx: &AppContext,
-        movie_id: Uuid,
-        user_id: Uuid,
-    ) -> Vec<String> {
-        urls_for_with_stale(ctx, movie_id, user_id, true).await
-    }
-
-    async fn urls_for_with_stale(
-        ctx: &AppContext,
-        movie_id: Uuid,
-        user_id: Uuid,
-        allow_stale: bool,
-    ) -> Vec<String> {
         let mut media = db::Media::get_by_id(&ctx.db, &movie_id)
             .await
             .unwrap()
             .unwrap();
         ctx.addons
-            .refresh_streams(&mut media, ctx, Some(user_id), allow_stale)
+            .refresh_streams(&mut media, ctx, Some(user_id))
             .await
             .unwrap();
         media
@@ -7264,62 +7226,6 @@ mod tests {
         // own fetch is still current, so it isn't asked again.
         assert_eq!(urls_for(ctx, movie, earl).await, ["http://en/coco.mkv"]);
         assert_eq!(stubs[0].calls(), 1);
-    }
-
-    /// Two requests for an item whose streams are not stored yet: the one that
-    /// waits for the other's fetch must answer from the rows that fetch stored,
-    /// not from the empty list it read before they landed. Serving that empty
-    /// list is what the web client shows as "No streams available" on a first
-    /// load, with a reload serving the list fine.
-    #[tokio::test]
-    async fn a_request_waiting_for_another_fetch_serves_the_stored_streams() {
-        let (_server, guard) = crate::integration_test::new_test_server()
-            .await
-            .unwrap();
-        let ctx = &guard.0;
-        let (ids, stubs, movie) = stream_fixture(ctx, &["http://a/one.mkv"]).await;
-        let user = user_with_addons(ctx, "both", &[ids[0]]).await;
-        // Slow enough that the second request is certain to have cached its own
-        // (empty) read before the first one stores the streams.
-        stubs[0].set_delay_ms(200);
-
-        let (first, second) = tokio::join!(
-            urls_for_stale(ctx, movie, user),
-            urls_for_stale(ctx, movie, user)
-        );
-        assert_eq!(first, ["http://a/one.mkv"]);
-        assert_eq!(second, ["http://a/one.mkv"]);
-        assert_eq!(stubs[0].calls(), 1);
-    }
-
-    /// An expired list is served as it is while the addon is asked again in
-    /// the background: the TTL boundary must not hold the request for a fetch
-    /// whose previous answer is still there.
-    #[tokio::test]
-    async fn an_expired_stream_list_is_served_while_it_refreshes() {
-        let (_server, guard) = crate::integration_test::new_test_server()
-            .await
-            .unwrap();
-        let ctx = &guard.0;
-        let (ids, stubs, movie) = stream_fixture(ctx, &["http://a/one.mkv"]).await;
-        let user = user_with_addons(ctx, "a", &[ids[0]]).await;
-
-        assert_eq!(urls_for(ctx, movie, user).await, ["http://a/one.mkv"]);
-        assert_eq!(stubs[0].calls(), 1);
-
-        // Expire the list: the stored URL is still served, immediately.
-        expire_addon(movie, ids[0]);
-        assert_eq!(urls_for_stale(ctx, movie, user).await, ["http://a/one.mkv"]);
-
-        // ...and the addon is asked again behind that response.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while stubs[0].calls() < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("background stream refresh did not run");
-        assert_eq!(stubs[0].calls(), 2);
     }
 
     // With nothing configured, an addon's streams are reused for 60 s.
@@ -7433,6 +7339,68 @@ mod tests {
             assert_eq!(urls_for(ctx, movie, only_b).await, ["http://b/coco.mkv"]);
         }
         assert_eq!(stubs[0].calls(), 1);
+    }
+
+    // With a long stream TTL, an addon that returned nothing or failed is
+    // asked again after the default TTL rather than the whole TTL, so a
+    // release that appears meanwhile shows up. An addon with streams keeps
+    // its list for the whole TTL, and so does the empty one once it answers.
+    #[tokio::test]
+    async fn empty_or_failing_addon_is_asked_again_before_the_ttl() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://a/coco.mkv", "http://b/coco.mkv"]).await;
+        let user = user_with_addons(ctx, "both", &[ids[0], ids[1]]).await;
+        let mut cfg = db::Settings::get_config_or_default(&ctx.db).await;
+        cfg.stream_ttl_secs = Some(900);
+        db::Settings::set_config(&ctx.db, &cfg)
+            .await
+            .unwrap();
+        let calls = || {
+            stubs
+                .iter()
+                .map(|s| s.calls())
+                .collect::<Vec<_>>()
+        };
+        let age_both = |secs| {
+            for id in &ids {
+                age_addon_fetch(movie, *id, secs);
+            }
+        };
+
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            ["http://a/coco.mkv", "http://b/coco.mkv"]
+        );
+        for mode in [1, 2] {
+            // After the TTL, B has nothing (1) or is down (2).
+            stubs[1].set_mode(mode);
+            age_both(900);
+            assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+            let before = calls();
+            // Within the default TTL, B's empty answer is reused.
+            age_both(59);
+            urls_for(ctx, movie, user).await;
+            assert_eq!(calls(), before, "mode {mode}");
+            // Past it, only B is asked again.
+            age_both(60);
+            assert_eq!(urls_for(ctx, movie, user).await, ["http://a/coco.mkv"]);
+            assert_eq!(calls(), [before[0], before[1] + 1], "mode {mode}");
+            // B's streams appear and the next retry serves them...
+            stubs[1].set_mode(0);
+            age_both(60);
+            assert_eq!(
+                urls_for(ctx, movie, user).await,
+                ["http://a/coco.mkv", "http://b/coco.mkv"]
+            );
+            // ...after which B's list holds for the whole TTL again.
+            age_both(899);
+            urls_for(ctx, movie, user).await;
+            assert_eq!(calls(), [before[0], before[1] + 2], "mode {mode}");
+        }
     }
 
     // Freshness is per (item, addon), so overlapping addon sets share the

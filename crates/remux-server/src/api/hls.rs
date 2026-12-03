@@ -736,7 +736,17 @@ async fn create_hls_session(
                 .clone(),
             hevc_in_ts,
             source_frame_rate,
-            accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+            accelerator: {
+                let s = session
+                    .read()
+                    .await;
+                hw_accel::for_source(
+                    &encoding_opts,
+                    s.source_video_codec
+                        .as_deref(),
+                    s.source_video_bit_depth,
+                )
+            },
             source_video_range_type,
             enable_tonemapping: encoding_opts
                 .enable_tonemapping
@@ -1925,7 +1935,17 @@ async fn hls_segment_inner(
                         .read()
                         .await
                         .source_frame_rate,
-                    accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+                    accelerator: {
+                        let s = session
+                            .read()
+                            .await;
+                        hw_accel::for_source(
+                            &encoding_opts,
+                            s.source_video_codec
+                                .as_deref(),
+                            s.source_video_bit_depth,
+                        )
+                    },
                     source_video_range_type: session
                         .read()
                         .await
