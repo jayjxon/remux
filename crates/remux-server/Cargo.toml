@@ -50,6 +50,7 @@ tracing-subscriber = { version = "^0.3", features = [
 serde_derive = "1.0"
 anyhow = "^1.0"
 libc = "0.2"
+fs4 = "1.1.0"
 tracing = "^0.1"
 tracing-log = "^0.2"
 tower = { version = "^0.5", features = ["tokio", "util"] }
@@ -126,6 +127,7 @@ dashmap = "5.5"
 arc-swap = "1"
 rust_iso3166 = "0.1.14"
 quick-xml = { version = "0.37", features = ["encoding"] }
+unicode-normalization = "0.1"
 opendal = { version = "0.52", features = ["services-webdav", "services-fs"] }
 
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "http-api", "tracing-subscriber-utils"] }

@@ -733,6 +733,12 @@ pub struct ServerConfiguration {
     pub cache_path: Option<String>,
     #[default(Some(3))]
     pub log_file_retention_days: Option<i32>,
+    /// Directory the Backup Database task writes to; unset means `<data dir>/backups`.
+    #[default(None)]
+    pub database_backup_path: Option<String>,
+    /// How many database backups the Backup Database task keeps (at least 1).
+    #[default(Some(3))]
+    pub database_backup_keep: Option<i32>,
     #[default(Some(false))]
     pub is_startup_wizard_completed: Option<bool>,
     #[default(Some(DefaultWebClient::Jellyfin))]
@@ -802,6 +808,10 @@ pub struct ServerConfiguration {
     /// Show streams that don't match any group individually (default true).
     #[default(Some(true))]
     pub stream_groups_show_ungrouped: Option<bool>,
+    /// Keep the streams a group stands in for listed below the groups too, so
+    /// the groups act as shortcuts above the full list (default false).
+    #[default(Some(false))]
+    pub stream_groups_list_grouped: Option<bool>,
     /// Rank the stream groups themselves with the media source sort mode, by
     /// the best stream in each. Off keeps the order set on the groups page.
     #[default(Some(false))]
@@ -2029,6 +2039,31 @@ where
     deserialize_bool_from_anything(d)
 }
 
+/// An optional id that a client may send as an empty string when it has none:
+/// Jellyfin for Android sends `"MediaSourceId": ""` on every Play. Jellyfin
+/// reads an empty id as unset, so an empty or blank value is `None` here too;
+/// any other value must be a UUID. `#[query]` adds it to every `Option<Uuid>`.
+pub fn deserialize_option_uuid_empty_as_none<'de, D>(
+    d: D,
+) -> Result<Option<Uuid>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<String>::deserialize(d)? {
+        Some(s)
+            if !s
+                .trim()
+                .is_empty() =>
+        {
+            s.trim()
+                .parse::<Uuid>()
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn deserialize_option_bool_from_anything<'de, D>(
     d: D,
 ) -> Result<Option<bool>, D::Error>
@@ -2508,7 +2543,6 @@ pub struct ProfileCondition {
 #[query]
 #[derive(Default, Debug, Deserialize, Clone)]
 #[serde(default)]
-#[serde_as]
 pub struct PlaybackInfoQuery {
     pub user_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
@@ -2521,7 +2555,6 @@ pub struct PlaybackInfoQuery {
     pub subtitle_stream_index: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
     pub max_audio_channels: Option<i64>,
-    #[serde_as(deserialize_as = "serde_with::DefaultOnError")]
     pub media_source_id: Option<Uuid>,
     pub live_stream_id: Option<String>,
     pub auto_open_live_stream: Option<bool>,
@@ -4663,6 +4696,83 @@ pub enum FilterRule {
     Upcoming {
         value: bool,
     },
+    /// Recommends titles for the requesting user from what they played
+    /// lately (their play history, including history a media tracker
+    /// imported; an episode counts as its series) and their favorites. Those
+    /// titles give a weight to each attribute of `dimension` they carry: a
+    /// title counts by how much the user liked it (their own rating, else
+    /// its rating; ignored titles not at all), double as a favorite, more
+    /// when newer, and a series by how much of it was played; an attribute
+    /// counts more the fewer titles share it (the rarity weight Similar
+    /// uses). Attributes most of the library has are dropped and only the
+    /// strongest are kept. A title of the same kind as one of those plays
+    /// matches when it shares enough of them (in `genre` mode, also a person
+    /// in common), the user may see it and hasn't played it; its rating,
+    /// weighted by its vote count, scales its score. The best `limit`
+    /// matches are kept. The collection lists them best first unless it or
+    /// the client picks another sort. Every field has a default, so
+    /// `{"field": "for_you", "dimension": "director"}` is a full rule.
+    /// Without a requesting user nothing matches.
+    ForYou {
+        #[serde(default)]
+        dimension: ForYouDimension,
+        /// How many of the most recent distinct plays to start from
+        /// (default 50), plus up to as many favorites.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seeds: Option<u32>,
+        /// Ignore plays older than this many days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_days: Option<u32>,
+        /// How many of the strongest attributes to keep (default 12, 4 for
+        /// genres).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_attributes: Option<u32>,
+        /// Drop attributes carried by more than this share (0-1) of the
+        /// titles of a kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_share: Option<f64>,
+        /// How many of the kept attributes a title must share.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_overlap: Option<u32>,
+        /// How many of the best matches to keep; 0 keeps them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// One recommendation row per seed: titles like one thing the requesting
+    /// user played lately, ranked the way `ForYou` ranks them. `seed` picks
+    /// what the row is about and `index` which one (1 = the first):
+    /// - `title`: the `index`th most recent distinct play (an episode counts
+    ///   as its series). A title of the same kind matches when it shares at
+    ///   least `min_overlap` of that play's genres, top-billed cast,
+    ///   directors and creators, writers and studios, each weighted by rarity.
+    /// - `genre`, `actor`, `director`, `writer`, `studio`: the `index`th
+    ///   strongest attribute of that dimension in the user's recent plays (as
+    ///   `ForYou` weighs them). A title matches when it has it.
+    ///
+    /// Only plays of the kinds the collection lists count. `name`, when set,
+    /// is the collection's name for the requesting user, with `{seed}`
+    /// replaced by the seed's name (e.g. "Because you watched {seed}").
+    /// Without a requesting user, or a seed at `index`, nothing matches.
+    RecentSeed {
+        #[serde(default)]
+        seed: RecentSeedKind,
+        /// Which seed, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        /// The collection's name for the requesting user; `{seed}` is
+        /// replaced by the seed's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Ignore plays older than this many days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_days: Option<u32>,
+        /// For `title`: how many of the play's attributes a title must share.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_overlap: Option<u32>,
+        /// How many of the best matches to keep; 0 keeps them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
 }
 
 /// Whether all rules must match (AND) or any rule must match (OR).
@@ -4672,6 +4782,50 @@ pub enum FilterMatchMode {
     #[default]
     All,
     Any,
+}
+
+/// Which attribute of a title a `ForYou` rule recommends by.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForYouDimension {
+    #[default]
+    Genre,
+    /// The top-billed cast.
+    Actor,
+    /// Directors, and the creators of series.
+    Director,
+    Writer,
+    Studio,
+}
+
+/// What a `RecentSeed` row is about.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentSeedKind {
+    /// One recently played title.
+    #[default]
+    Title,
+    Genre,
+    /// A top-billed actor.
+    Actor,
+    /// A director, or the creator of a series.
+    Director,
+    Writer,
+    Studio,
+}
+
+impl RecentSeedKind {
+    /// The `ForYou` dimension of an attribute seed; `None` for `Title`.
+    pub fn dimension(self) -> Option<ForYouDimension> {
+        match self {
+            Self::Title => None,
+            Self::Genre => Some(ForYouDimension::Genre),
+            Self::Actor => Some(ForYouDimension::Actor),
+            Self::Director => Some(ForYouDimension::Director),
+            Self::Writer => Some(ForYouDimension::Writer),
+            Self::Studio => Some(ForYouDimension::Studio),
+        }
+    }
 }
 
 impl FilterRule {
@@ -4704,8 +4858,36 @@ impl CollectionFilter {
                         | FilterRule::Favorite { .. }
                         | FilterRule::Watchlist { .. }
                         | FilterRule::Played { .. }
+                        | FilterRule::ForYou { .. }
+                        | FilterRule::RecentSeed { .. }
                 )
             })
+    }
+
+    /// The first ranked rule (`ForYou` or `RecentSeed`) in the filter. A
+    /// collection with one lists its matches best first unless it or the
+    /// client chose another order.
+    pub fn for_you_rule(&self) -> Option<&FilterRule> {
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .find(|r| {
+                matches!(r, FilterRule::ForYou { .. } | FilterRule::RecentSeed { .. })
+            })
+    }
+
+    /// The first `RecentSeed` rule with a `name` template.
+    pub fn recent_seed_name_rule(&self) -> Option<&FilterRule> {
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .find(|r| matches!(r, FilterRule::RecentSeed { name: Some(_), .. }))
     }
 
     /// Whether every item this filter returns is upcoming, which makes the
@@ -5940,6 +6122,9 @@ pub struct HlsVideoQuery {
     /// because the profile isn't available on this request.
     pub video_codec_tag: Option<String>,
     pub audio_codec: Option<String>,
+    /// `ts` or `mp4`: the HLS segment container PlaybackInfo picked from the
+    /// client's transcoding profiles, carried here as in Jellyfin.
+    pub segment_container: Option<String>,
     pub segment_length: Option<i32>,
     pub start_time_ticks: Option<i64>,
     pub max_width: Option<i32>,
@@ -6356,6 +6541,18 @@ impl Endpoint for PublicSystemInfo {
 
     fn path(&self) -> String {
         "/system/info/public".into()
+    }
+}
+
+/// `GET /system/info`. `ProgramDataPath` is filled for admins only.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GetSystemInfo;
+
+impl Endpoint for GetSystemInfo {
+    type Output = SystemInfo;
+
+    fn path(&self) -> String {
+        "/system/info".into()
     }
 }
 
@@ -8088,6 +8285,79 @@ pub fn common_audio_languages() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+/// ISO 639-2/B code for a language named in English, as add-ons and the
+/// release-name parser report the audio languages of a release (e.g.
+/// AIOStreams' `parsedFile.languages`: "English", "Spanish", "Latino",
+/// "Portuguese (Brazil)"). Regional variants map to their base language
+/// ("Latino" is Latin American Spanish). Labels that say the release has more
+/// audio than listed ("Multi", "Dual Audio", hunch's `mul` / `und`) map to
+/// `mul` / `und`, so callers can tell the list is incomplete. Other labels
+/// ("Dubbed", "Original", "Unknown") and unknown names return `None`.
+pub fn language_code_from_name(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    const INCOMPLETE: &[(&str, &str)] = &[
+        ("mul", "mul"),
+        ("Multi", "mul"),
+        ("Multi Audio", "mul"),
+        ("Multi-Audio", "mul"),
+        ("Dual Audio", "mul"),
+        ("Dual-Audio", "mul"),
+        ("Dual Language", "mul"),
+        ("und", "und"),
+    ];
+    if let Some((_, code)) = INCOMPLETE
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+    {
+        return Some(code);
+    }
+    if let Some((code, _)) = common_audio_languages()
+        .iter()
+        .find(|(_, label)| label.eq_ignore_ascii_case(name))
+    {
+        return Some(code);
+    }
+    const OTHER: &[(&str, &str)] = &[
+        ("Latino", "spa"),
+        ("Portuguese (Brazil)", "por"),
+        ("Bengali", "ben"),
+        ("Bulgarian", "bul"),
+        ("Catalan", "cat"),
+        ("Croatian", "hrv"),
+        ("Czech", "cze"),
+        ("Danish", "dan"),
+        ("Dutch", "dut"),
+        ("Estonian", "est"),
+        ("Finnish", "fin"),
+        ("Flemish", "dut"),
+        ("nl-be", "dut"),
+        ("Greek", "gre"),
+        ("Gujarati", "guj"),
+        ("Hungarian", "hun"),
+        ("Indonesian", "ind"),
+        ("Kannada", "kan"),
+        ("Latvian", "lav"),
+        ("Lithuanian", "lit"),
+        ("Malay", "may"),
+        ("Malayalam", "mal"),
+        ("Marathi", "mar"),
+        ("Norwegian", "nor"),
+        ("Persian", "per"),
+        ("Punjabi", "pan"),
+        ("Serbian", "srp"),
+        ("Slovak", "slo"),
+        ("Slovenian", "slv"),
+        ("Swedish", "swe"),
+        ("Tamil", "tam"),
+        ("Telugu", "tel"),
+        ("Thai", "tha"),
+    ];
+    OTHER
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+        .map(|(_, code)| *code)
+}
+
 pub fn normalize_lang_code(code: &str) -> String {
     match code
         .to_ascii_lowercase()
@@ -8166,7 +8436,11 @@ pub enum StreamRule {
     },
     /// Audio track language (ISO 639-2/B code, e.g. "rus", "eng"). Matches if any
     /// audio stream in `probe_data` has a listed language. A stream with no probe
-    /// data passes the rule so unprobed sources are not silently dropped.
+    /// data is judged on the audio languages its add-on reports for the release,
+    /// else on those parsed from the release name; when none says anything, it
+    /// passes the rule so unprobed sources are not silently dropped. A listed
+    /// "Multi" / "Dual Audio" marker means the list is incomplete: a listed
+    /// language still matches, but a miss passes through. Probe data wins.
     AudioLanguage {
         op: SetOp,
         values: Vec<String>,
@@ -9069,6 +9343,40 @@ impl Endpoint for RegenerateCollectionImage {
 mod tests {
     use super::*;
 
+    /// Jellyfin for Android sends `"MediaSourceId": ""` on every Play (#893).
+    #[test]
+    fn playback_info_reads_an_empty_media_source_id_as_unset() {
+        let q: PlaybackInfoQuery = serde_json::from_str(
+            r#"{"MaxStreamingBitrate":17337461,"MediaSourceId":"","UserId":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(q.media_source_id, None);
+        assert_eq!(q.max_streaming_bitrate, Some(17337461));
+
+        let id = Uuid::new_v4();
+        let q: PlaybackInfoQuery =
+            serde_json::from_str(&format!(r#"{{"MediaSourceId":"{}"}}"#, id.simple()))
+                .unwrap();
+        assert_eq!(q.media_source_id, Some(id));
+
+        let q: PlaybackInfoQuery =
+            serde_json::from_str(r#"{"MediaSourceId":null}"#).unwrap();
+        assert_eq!(q.media_source_id, None);
+        assert!(
+            serde_json::from_str::<PlaybackInfoQuery>(r#"{"MediaSourceId":"nope"}"#)
+                .is_err()
+        );
+    }
+
+    /// Every `Option<Uuid>` of a `#[query]` struct reads an empty value as
+    /// unset, in a query string too.
+    #[test]
+    fn query_reads_an_empty_uuid_as_unset() {
+        let q: PlaybackInfoQuery =
+            serde_urlencoded::from_str("MediaSourceId=&UserId=x").unwrap();
+        assert_eq!(q.media_source_id, None);
+    }
+
     #[test]
     fn duotone_layout_round_trips() {
         let config: CollectionImageConfig = serde_json::from_str(
@@ -9594,6 +9902,27 @@ mod tests {
         assert_eq!(language_label("fra"), "French");
         assert_eq!(language_label("deu"), "German");
         assert_eq!(language_label("xxx"), "xxx");
+    }
+
+    #[test]
+    fn language_code_from_name_maps_addon_language_names() {
+        assert_eq!(language_code_from_name("English"), Some("eng"));
+        assert_eq!(language_code_from_name("spanish"), Some("spa"));
+        assert_eq!(language_code_from_name("Latino"), Some("spa"));
+        assert_eq!(language_code_from_name("Portuguese (Brazil)"), Some("por"));
+        assert_eq!(language_code_from_name("French"), Some("fre"));
+        assert_eq!(language_code_from_name("Dutch"), Some("dut"));
+        // Names hunch gives for release-name tags.
+        assert_eq!(language_code_from_name("Catalan"), Some("cat"));
+        assert_eq!(language_code_from_name("nl-be"), Some("dut"));
+        // Markers of more audio than listed.
+        for label in ["Multi", "MULTi", "Dual Audio", "mul"] {
+            assert_eq!(language_code_from_name(label), Some("mul"), "{label}");
+        }
+        assert_eq!(language_code_from_name("und"), Some("und"));
+        for label in ["Dubbed", "Original", "Unknown", ""] {
+            assert_eq!(language_code_from_name(label), None, "{label}");
+        }
     }
 
     #[test]
@@ -10751,8 +11080,103 @@ mod tests {
         assert!(with(FilterRule::Watchlist { value: true }).is_per_user());
         assert!(with(FilterRule::Favorite { value: true }).is_per_user());
         assert!(with(FilterRule::Played { value: false }).is_per_user());
+        assert!(
+            with(FilterRule::ForYou {
+                dimension: ForYouDimension::Genre,
+                seeds: None,
+                window_days: None,
+                top_attributes: None,
+                max_share: None,
+                min_overlap: None,
+                limit: None,
+            })
+            .is_per_user()
+        );
         assert!(!with(FilterRule::HasTrailer { value: true }).is_per_user());
         assert!(!CollectionFilter::default().is_per_user());
+    }
+
+    #[test]
+    fn for_you_rule_needs_only_its_field() {
+        let rule: FilterRule = serde_json::from_str(r#"{"field":"for_you"}"#).unwrap();
+        assert_eq!(
+            rule,
+            FilterRule::ForYou {
+                dimension: ForYouDimension::Genre,
+                seeds: None,
+                window_days: None,
+                top_attributes: None,
+                max_share: None,
+                min_overlap: None,
+                limit: None,
+            }
+        );
+        let rule: FilterRule = serde_json::from_str(
+            r#"{"field":"for_you","dimension":"director","seeds":5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"field": "for_you", "dimension": "director", "seeds": 5})
+        );
+        let filter = CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule.clone()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(filter.for_you_rule(), Some(&rule));
+        assert_eq!(CollectionFilter::default().for_you_rule(), None);
+    }
+
+    #[test]
+    fn recent_seed_rule_round_trips_and_is_per_user() {
+        let rule: FilterRule = serde_json::from_str(
+            r#"{"field":"recent_seed","seed":"actor","index":2,"name":"More with {seed}"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rule,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Actor,
+                index: Some(2),
+                name: Some("More with {seed}".into()),
+                window_days: None,
+                min_overlap: None,
+                limit: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"field": "recent_seed", "seed": "actor", "index": 2, "name": "More with {seed}"})
+        );
+        let bare: FilterRule =
+            serde_json::from_str(r#"{"field":"recent_seed"}"#).unwrap();
+        assert!(matches!(
+            bare,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Title,
+                name: None,
+                ..
+            }
+        ));
+        let filter = |rule: FilterRule| CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(filter(rule.clone()).is_per_user());
+        assert_eq!(filter(rule.clone()).for_you_rule(), Some(&rule));
+        assert_eq!(filter(rule.clone()).recent_seed_name_rule(), Some(&rule));
+        assert_eq!(filter(bare).recent_seed_name_rule(), None);
+        assert_eq!(RecentSeedKind::Title.dimension(), None);
+        assert_eq!(
+            RecentSeedKind::Director.dimension(),
+            Some(ForYouDimension::Director)
+        );
     }
 
     #[test]

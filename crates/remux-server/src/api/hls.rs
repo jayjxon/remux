@@ -60,6 +60,19 @@ async fn version_as_source(
     id
 }
 
+/// Whether a session's ffmpeg starts with the playlist request rather than
+/// waiting for its first segment request.
+///
+/// Live has no first segment to wait for. A recorded TS session waits for the
+/// segment, because the segment URL's `runtimeTicks` is what tells us where to
+/// start. An fMP4 client asks for `init.mp4` (the `EXT-X-MAP`) before any
+/// media segment, so a recorded fMP4 session has to start here too: otherwise
+/// the init file waits 10 s for an ffmpeg no segment request has started and
+/// answers 404, and no segment request follows.
+fn starts_on_playlist(is_live: bool, use_fmp4: bool) -> bool {
+    is_live || use_fmp4
+}
+
 async fn create_hls_session(
     state: &AppState,
     auth: &auth::AuthSession,
@@ -394,14 +407,26 @@ async fn create_hls_session(
         let client_profile = auth
             .device
             .parsed_device_profile();
-        let hevc_in_ts = client_profile
-            .as_ref()
-            .is_some_and(client_wants_hevc_in_ts);
-        let segment_container = SegmentContainer::for_codecs(
-            video_codec.is_copy(),
-            source_video_codec.as_deref(),
-            hevc_in_ts,
-        );
+        // The container PlaybackInfo chose travels on the URL, as in
+        // Jellyfin; a URL without one gets the same choice from the profile.
+        let segment_container = q
+            .segment_container
+            .as_deref()
+            .and_then(SegmentContainer::from_query)
+            .filter(|_| !is_live)
+            .unwrap_or_else(|| {
+                SegmentContainer::for_client(
+                    client_profile.as_ref(),
+                    video_codec.is_copy(),
+                    source_video_codec.as_deref(),
+                    audio_codec.is_copy(),
+                    source_audio.and_then(|s| {
+                        s.codec
+                            .as_deref()
+                    }),
+                    is_live,
+                )
+            });
         let hls_profile = client_profile
             .as_ref()
             .and_then(|p| hls_transcoding_profile(p, segment_container));
@@ -568,6 +593,9 @@ async fn create_hls_session(
                 s.profile
                     .clone()
             });
+        let source_video_bit_depth = source_video_stream
+            .as_ref()
+            .and_then(|s| crate::playback::probe::stream_bit_depth(s));
         let source_video_level = source_video_stream
             .as_ref()
             .and_then(|s| s.level);
@@ -661,8 +689,9 @@ async fn create_hls_session(
                 .await;
             session.audio_channels = audio_channels;
             session.source_audio_index = source_audio.map(|s| s.index as i32);
-            session.hevc_in_ts = hevc_in_ts;
+            session.segment_container = Some(segment_container);
             session.input_is_hls = resolved_media.probes_as_hls();
+            session.source_video_bit_depth = source_video_bit_depth;
         }
         if !state
             .ctx
@@ -734,19 +763,17 @@ async fn create_hls_session(
                 .await
                 .hevc_copy_tag
                 .clone(),
-            hevc_in_ts,
+            segment_container: Some(segment_container),
             source_frame_rate,
-            accelerator: {
-                let s = session
+            accelerator: hw_accel::for_source(
+                &encoding_opts,
+                session
                     .read()
-                    .await;
-                hw_accel::for_source(
-                    &encoding_opts,
-                    s.source_video_codec
-                        .as_deref(),
-                    s.source_video_bit_depth,
-                )
-            },
+                    .await
+                    .source_video_codec
+                    .as_deref(),
+                source_video_bit_depth,
+            ),
             source_video_range_type,
             enable_tonemapping: encoding_opts
                 .enable_tonemapping
@@ -798,10 +825,23 @@ async fn create_hls_session(
             .enable_video_transcoding
             .unwrap_or(true);
         let session_clone = session.clone();
+        let mut params = params;
+        let start_on_playlist = starts_on_playlist(
+            is_live,
+            session
+                .read()
+                .await
+                .use_fmp4(),
+        );
+        if start_on_playlist && !is_live {
+            // A recorded fMP4 session starts here, so the playlist's
+            // `StartTimeTicks` (the resume position) is where it has to
+            // start. A recorded TS session starts later, from the first
+            // segment request's `runtimeTicks`, and leaves this unset.
+            params.start_time_ticks = q.start_time_ticks;
+        }
         tokio::spawn(async move {
-            // A recorded title must wait for its first segment request, which
-            // is what tells us where to start.
-            if !is_live {
+            if !start_on_playlist {
                 return;
             }
             let play_session_id = play_session_id_for_log;
@@ -989,36 +1029,6 @@ fn resolve_hls_audio_codec(
     } else {
         requested.clone()
     }
-}
-
-/// Whether the client takes HEVC in MPEG-TS HLS segments: it lists `hevc` in a
-/// TS HLS video profile and in no fMP4 one. jellyfin-web declares that for
-/// webOS and Tizen unless the user ticks "Prefer fMP4-HLS" (their native
-/// players stall on fMP4 HEVC). Every other client, and one with no stored
-/// profile, keeps fMP4, which iOS and the HLS spec require for HEVC.
-fn client_wants_hevc_in_ts(profile: &remux_sdks::remux::DeviceProfile) -> bool {
-    use remux_sdks::remux::{DlnaProfileType, TranscodingProtocol, VideoContainer};
-    let lists_hevc = |is_container: fn(&VideoContainer) -> bool| {
-        profile
-            .transcoding_profiles
-            .iter()
-            .filter(|p| {
-                matches!(p.type_, Some(DlnaProfileType::Video))
-                    && matches!(p.protocol, Some(TranscodingProtocol::Hls))
-                    && p.container
-                        .as_ref()
-                        .is_some_and(is_container)
-            })
-            .any(|p| {
-                p.video_codec
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|c| c.is_hevc())
-            })
-    };
-    lists_hevc(|c| matches!(c, VideoContainer::Ts))
-        && !lists_hevc(|c| matches!(c, VideoContainer::Mp4 | VideoContainer::M4v))
 }
 
 /// The transcoding profile the client declared for HLS in the segment
@@ -1284,10 +1294,6 @@ fn should_serve_ffmpeg_variant_playlist(
     _use_fmp4: bool,
     _start_time_secs: u32,
 ) -> bool {
-    // A recorded title always gets the synthetic full-length playlist from
-    // segment 0; ffmpeg starts on the first segment request (see
-    // `transcode_needs_restart`). Serving ffmpeg's playlist instead would only
-    // cover the window it has written, taking away the seek bar.
     is_live
 }
 
@@ -1299,17 +1305,24 @@ fn transcode_needs_restart(
     is_live: bool,
     state: &TranscodeState,
     current_idx: Option<u32>,
+    run_start_idx: u32,
     requested_idx: u32,
     segment_length: u32,
 ) -> bool {
     match current_idx {
         // Nothing on disk yet. A recorded session that has never started is
-        // `Starting`; a running one is still buffering its first segment.
+        // `Starting`; a running one is still buffering its first segment,
+        // `run_start_idx`. A request outside what that run will write restarts
+        // it there: Safari asks for segment 0 before seeking, even when the
+        // playlist request started an fMP4 run at the resume position, and
+        // waiting would hold it until the player gives up.
         None => {
             if is_live {
                 matches!(state, TranscodeState::Error(_) | TranscodeState::Complete)
             } else {
                 !matches!(state, TranscodeState::Running)
+                    || requested_idx < run_start_idx
+                    || requested_idx - run_start_idx > 24 / segment_length.max(1)
             }
         }
         Some(cur) if !is_live && requested_idx < cur => true, // seeking backward
@@ -1812,10 +1825,12 @@ async fn hls_segment_inner(
                     .context_not_found("segment is no longer available"));
             }
 
+            let run_start_idx = s.start_time_secs / segment_length.max(1);
             let needs_restart = transcode_needs_restart(
                 s.is_live,
                 &s.state,
                 current_idx,
+                run_start_idx,
                 requested_idx,
                 segment_length,
             );
@@ -1927,10 +1942,10 @@ async fn hls_segment_inner(
                         .await
                         .hevc_copy_tag
                         .clone(),
-                    hevc_in_ts: session
+                    segment_container: session
                         .read()
                         .await
-                        .hevc_in_ts,
+                        .segment_container,
                     source_frame_rate: session
                         .read()
                         .await
@@ -2080,22 +2095,45 @@ mod tests {
     fn a_recorded_transcode_starts_on_the_first_segment_and_follows_seeks() {
         use super::TranscodeState::{Complete, Error, Running, Starting};
         // Nothing has started, or the last run ended: start at this segment.
-        assert!(super::transcode_needs_restart(false, &Starting, None, 0, 6));
-        assert!(super::transcode_needs_restart(false, &Complete, None, 0, 6));
+        assert!(super::transcode_needs_restart(
+            false, &Starting, None, 0, 0, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false, &Complete, None, 0, 0, 6
+        ));
         assert!(super::transcode_needs_restart(
             false,
             &Error("x".into()),
             None,
             0,
+            0,
             6
         ));
         // Already running and buffering its first segment: wait for it.
-        assert!(!super::transcode_needs_restart(false, &Running, None, 0, 6));
+        // A run the fMP4 playlist started at the resume position (segment
+        // 541) is buffering: its own segments wait, segment 0 (Safari asks
+        // for it before seeking) or one far ahead restarts at once.
+        assert!(!super::transcode_needs_restart(
+            false, &Running, None, 541, 541, 6
+        ));
+        assert!(!super::transcode_needs_restart(
+            false, &Running, None, 541, 543, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false, &Running, None, 541, 0, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false, &Running, None, 541, 560, 6
+        ));
+        assert!(!super::transcode_needs_restart(
+            false, &Running, None, 0, 0, 6
+        ));
         // Inside the retained window (24 s at 6 s segments): wait.
         assert!(!super::transcode_needs_restart(
             false,
             &Running,
             Some(10),
+            0,
             14,
             6
         ));
@@ -2104,6 +2142,7 @@ mod tests {
             false,
             &Running,
             Some(10),
+            0,
             9,
             6
         ));
@@ -2111,6 +2150,7 @@ mod tests {
             false,
             &Running,
             Some(10),
+            0,
             15,
             6
         ));
@@ -2120,6 +2160,7 @@ mod tests {
             true,
             &Running,
             Some(10),
+            0,
             9,
             6
         ));
@@ -2127,6 +2168,7 @@ mod tests {
             true,
             &Running,
             Some(10),
+            0,
             15,
             6
         ));
@@ -2338,15 +2380,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_live_session_serves_ffmpegs_variant_playlist() {
-        // A recorded title always gets the synthetic playlist from segment 0,
-        // whatever its resume position.
+    fn resumed_ts_hls_uses_ffmpeg_variant_playlist() {
         assert!(!super::should_serve_ffmpeg_variant_playlist(
             false, false, 0
         ));
         assert!(!super::should_serve_ffmpeg_variant_playlist(
             false, false, 1
         ));
+        // fMP4 now also uses synthetic VOD playlist — full seek bar from the start.
         assert!(!super::should_serve_ffmpeg_variant_playlist(false, true, 0));
         assert!(super::should_serve_ffmpeg_variant_playlist(true, false, 0));
     }
@@ -2557,23 +2598,24 @@ mod tests {
             .unwrap()
             };
         // webOS/Tizen default: TS lists hevc, no fMP4 profile.
-        assert!(super::client_wants_hevc_in_ts(&profile(&[(
-            "ts",
-            "h264,hevc"
-        )])));
+        assert!(crate::playback::session::client_wants_hevc_in_ts(&profile(
+            &[("ts", "h264,hevc")]
+        )));
         // The user ticked "Prefer fMP4-HLS": both are declared.
-        assert!(!super::client_wants_hevc_in_ts(&profile(&[
-            ("mp4", "av1,hevc,h264"),
-            ("ts", "h264,hevc"),
-        ])));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &profile(&[("mp4", "av1,hevc,h264"), ("ts", "h264,hevc"),])
+        ));
         // Safari/Chrome: fMP4 with hevc, TS without it.
-        assert!(!super::client_wants_hevc_in_ts(&profile(&[
-            ("mp4", "av1,hevc,h264"),
-            ("ts", "h264"),
-        ])));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &profile(&[("mp4", "av1,hevc,h264"), ("ts", "h264"),])
+        ));
         // TS without hevc, or no HLS profile at all, keeps the fMP4 default.
-        assert!(!super::client_wants_hevc_in_ts(&profile(&[("ts", "h264")])));
-        assert!(!super::client_wants_hevc_in_ts(&Default::default()));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &profile(&[("ts", "h264")])
+        ));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &Default::default()
+        ));
     }
 
     #[test]
@@ -2586,7 +2628,7 @@ mod tests {
                 }]
             }))
             .unwrap();
-        assert!(!super::client_wants_hevc_in_ts(&profile));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(&profile));
     }
 
     #[test]
@@ -2791,6 +2833,16 @@ mod tests {
             Some(2)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fmp4_starts_with_the_playlist_and_ts_with_the_first_segment() {
+        // A recorded TS session waits for its first segment request, which is
+        // where it starts; live and fMP4 start with the playlist request.
+        assert!(!super::starts_on_playlist(false, false));
+        assert!(super::starts_on_playlist(false, true));
+        assert!(super::starts_on_playlist(true, false));
+        assert!(super::starts_on_playlist(true, true));
     }
 
     #[test]
