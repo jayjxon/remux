@@ -24,6 +24,7 @@ use crate::{
     playback::{
         codec::CodecTarget,
         decision::{PlaybackPermissions, audio_is_passthrough, selected_audio_stream},
+        engine::InputTrack,
         hw_accel,
         session::{SegmentContainer, TranscodeSession, TranscodeState},
     },
@@ -67,8 +68,8 @@ async fn version_as_source(
 /// segment, because the segment URL's `runtimeTicks` is what tells us where to
 /// start. An fMP4 client asks for `init.mp4` (the `EXT-X-MAP`) before any
 /// media segment, so a recorded fMP4 session has to start here too: otherwise
-/// the init file waits 10 s for an ffmpeg no segment request has started and
-/// answers 404, and no segment request follows.
+/// the init file waits out `init_wait` for an ffmpeg no segment request has
+/// started and answers 404, and no segment request follows.
 fn starts_on_playlist(is_live: bool, use_fmp4: bool) -> bool {
     is_live || use_fmp4
 }
@@ -388,6 +389,23 @@ async fn create_hls_session(
                         .map(i64::from),
                 )
             });
+        // ffmpeg maps the probed streams by their place in the file, never
+        // by the client's index (see `InputTrack`).
+        let audio_track = resolved_media
+            .probe_data
+            .as_ref()
+            .zip(source_audio)
+            .and_then(|(probe, audio)| InputTrack::of(probe, audio));
+        let subtitle_track = resolved_media
+            .probe_data
+            .as_ref()
+            .and_then(|probe| {
+                InputTrack::subtitle(
+                    probe,
+                    q.subtitle_stream_index
+                        .map(i64::from),
+                )
+            });
         let source_audio_codec = source_audio.and_then(|s| {
             s.codec
                 .clone()
@@ -689,6 +707,8 @@ async fn create_hls_session(
                 .await;
             session.audio_channels = audio_channels;
             session.source_audio_index = source_audio.map(|s| s.index as i32);
+            session.audio_track = audio_track;
+            session.subtitle_track = subtitle_track;
             session.segment_container = Some(segment_container);
             session.input_is_hls = resolved_media.probes_as_hls();
             session.source_video_bit_depth = source_video_bit_depth;
@@ -737,13 +757,8 @@ async fn create_hls_session(
                 .audio_bit_rate
                 .map(|v| v as u32),
             audio_channels,
-            audio_stream_index: q
-                .audio_stream_index
-                .map(|v| v as i32)
-                .filter(|&v| v >= 0),
-            subtitle_stream_index: q
-                .subtitle_stream_index
-                .map(|v| v as i32),
+            audio_track,
+            subtitle_track,
             burn_subtitle,
             subtitle_width: None,
             subtitle_height: None,
@@ -1068,7 +1083,7 @@ fn hls_transcoding_profile(
 /// can be copied into the segments. No list (or an empty one) means the client
 /// declared no restriction, and a source without a codec is left alone. A codec
 /// that cannot be recognised is not accepted when the client listed codecs.
-fn client_accepts_audio(
+pub(crate) fn client_accepts_audio(
     source_audio_codec: Option<&str>,
     client_audio_codecs: Option<&[AudioCodec]>,
 ) -> bool {
@@ -1688,6 +1703,13 @@ fn segment_wait(is_live: bool) -> std::time::Duration {
     std::time::Duration::from_secs(if is_live { LIVE_SECS } else { VOD_SECS })
 }
 
+/// How long a request for `init.mp4` waits for ffmpeg to write it: as long as
+/// a media segment, but never less than the 10 s it always had, which a live
+/// re-request after an ffmpeg restart still needs.
+fn init_wait(is_live: bool) -> std::time::Duration {
+    segment_wait(is_live).max(std::time::Duration::from_secs(10))
+}
+
 async fn hls_segment_inner(
     state: AppState,
     segment_id: String,
@@ -1732,11 +1754,15 @@ async fn hls_segment_inner(
         // is not enough: ffmpeg creates init.mp4 before buffering its content
         // out, so serving it in that window yields an empty init segment that
         // breaks the browser's decoder. Wait until the file is non-empty and
-        // stable.
-        if session.is_some() {
-            if !wait_for_file_ready(&init_path, std::time::Duration::from_secs(10))
+        // stable, as long as for a media segment: a torrent can take longer
+        // than 10 s to deliver its first bytes, and a 404 here makes the web
+        // client give up and start the whole playback over.
+        if let Some(s) = &session {
+            let is_live = s
+                .read()
                 .await
-            {
+                .is_live;
+            if !wait_for_file_ready(&init_path, init_wait(is_live)).await {
                 None::<()>.context_not_found("fMP4 init segment not ready")?;
             }
         } else if !init_path.exists() {
@@ -1854,9 +1880,9 @@ async fn hls_segment_inner(
                 let audio_codec = s
                     .audio_codec
                     .clone();
-                let audio_stream_index = s.audio_stream_index;
+                let audio_track = s.audio_track;
                 let audio_channels = s.audio_channels;
-                let subtitle_stream_index = s.subtitle_stream_index;
+                let subtitle_track = s.subtitle_track;
                 let burn_subtitle = s.burn_subtitle;
                 let video_bitrate = s.video_bitrate;
                 drop(s);
@@ -1921,8 +1947,8 @@ async fn hls_segment_inner(
                         .audio_bit_rate
                         .map(|v| v as u32),
                     audio_channels,
-                    audio_stream_index,
-                    subtitle_stream_index,
+                    audio_track,
+                    subtitle_track,
                     burn_subtitle,
                     subtitle_width: None,
                     subtitle_height: None,
@@ -2843,6 +2869,16 @@ mod tests {
         assert!(super::starts_on_playlist(false, true));
         assert!(super::starts_on_playlist(true, false));
         assert!(super::starts_on_playlist(true, true));
+    }
+
+    #[test]
+    fn init_segment_waits_as_long_as_a_media_segment_and_at_least_10_s() {
+        use std::time::Duration;
+        // VOD: a torrent can take longer than 10 s to deliver its first
+        // bytes, and a 404 for init.mp4 makes the web client start over.
+        assert_eq!(super::init_wait(false), super::segment_wait(false));
+        assert!(super::init_wait(false) > Duration::from_secs(10));
+        assert_eq!(super::init_wait(true), Duration::from_secs(10));
     }
 
     #[test]

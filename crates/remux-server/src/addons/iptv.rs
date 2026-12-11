@@ -954,7 +954,7 @@ fn channel_to_media(
         .logo
         .clone()
     {
-        media.set_image(db::ImageKind::Primary, url);
+        media.set_image(db::ImageKind::Primary, url.into_inner());
     }
     media
 }
@@ -1418,6 +1418,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: false,
+            window: None,
         };
         db::Media {
             id: collection_id,

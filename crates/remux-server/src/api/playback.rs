@@ -5,9 +5,9 @@ use axum::Json;
 use super::subtitles::{
     SidecarSubtitleRoute, SubtitleDedupSettings, append_external_subtitles,
     drop_unsupported_embedded_subtitles_with_external_match,
-    filter_external_subtitles_for_source, inject_sidecar_subtitles, local_sidecars,
-    provider_filename, push_local_sidecars, save_sidecar_subtitle_routes,
-    sidecar_block_start, without_sidecars,
+    filter_external_subtitles_for_source, first_free_index, inject_sidecar_subtitles,
+    local_sidecars, provider_filename, push_local_sidecars,
+    save_sidecar_subtitle_routes, sidecar_block_start, without_sidecars,
 };
 use axum::{
     body::Body,
@@ -28,7 +28,7 @@ use crate::{
     common::{TickUnit, ToRunTimeTicks},
     db,
     db::auth,
-    playback::{codec::CodecTarget, hw_accel},
+    playback::{codec::CodecTarget, engine::InputTrack, hw_accel},
     playback_session::{FfmpegTrack, ServedPlayback},
 };
 
@@ -65,6 +65,9 @@ struct SourceExtras {
     effective_stream_id: Uuid,
     /// The release the probed stream is from.
     effective_release: Release,
+    /// The first index after every stream the probe found, before any was
+    /// dropped for the device; addon subtitles are numbered from here.
+    first_free: i64,
     /// Background extraction to start if this ends up the source that plays.
     /// Never started for the other candidates: on a remote source it reads
     /// the whole file.
@@ -226,6 +229,8 @@ struct SourceSelection {
     saved_languages: remux_sdks::remux::RememberedLanguages,
     /// The user's bitrate limit, which caps any device's.
     bitrate_limit: Option<i64>,
+    /// The server's and user's remuxing and transcoding settings.
+    permissions: PlaybackPermissions,
     /// The item's series and season, when it is an episode.
     series_id: Option<Uuid>,
     season_id: Option<Uuid>,
@@ -245,6 +250,7 @@ impl SourceSelection {
         item_language: Option<String>,
         probe_cfg: &api::ServerConfiguration,
         subtitle_mode: remux_sdks::remux::EmbeddedSubtitleHandling,
+        permissions: PlaybackPermissions,
     ) -> Self {
         let db = &ctx.db;
         let item = db::Media::get_by_id(db, &id)
@@ -299,6 +305,7 @@ impl SourceSelection {
             saved_subtitle,
             saved_languages,
             bitrate_limit: user.bitrate_limit(),
+            permissions,
             series_id,
             season_id,
             binge_group,
@@ -357,6 +364,7 @@ impl SourceSelection {
     ) -> Option<SourceRankingContext<'a>> {
         (self.sort_mode != remux_sdks::remux::SortMediaSourcesMode::Disabled).then(
             || SourceRankingContext {
+                permissions: self.permissions,
                 mode: self.sort_mode,
                 device_profile,
                 is_4k_capable,
@@ -626,6 +634,7 @@ async fn items_playbackinfo_inner(
         selected_source_language.clone(),
         &probe_cfg,
         subtitle_mode,
+        playback_permissions,
     )
     .await;
     let mut service = selection.service(&state.ctx, id, media_source_id);
@@ -792,6 +801,10 @@ async fn items_playbackinfo_inner(
         if has_lyrics {
             api::inject_lyric_stream(&mut source);
         }
+        // Addon subtitles are numbered after every stream the probe found,
+        // like Jellyfin's external ones, so none takes the number of an
+        // embedded stream dropped for the device below.
+        let first_free = first_free_index(&source);
 
         // Drop an embedded subtitle stream that can't be delivered any way we
         // support (see `subtitle_codec_deliverable`: deliverable via Embed,
@@ -1132,6 +1145,7 @@ async fn items_playbackinfo_inner(
             stream_id: stream.id,
             effective_stream_id: effective_stream.id,
             effective_release: Release::of(&effective_stream),
+            first_free,
             subtitle_prefetch,
         });
         media_sources.push(source);
@@ -1149,6 +1163,7 @@ async fn items_playbackinfo_inner(
     {
         append_external_subtitles(
             std::slice::from_mut(source),
+            Some(extras.first_free),
             &extras.external_subtitles,
             &subtitle_languages,
             sort_device_profile.as_ref(),
@@ -1473,6 +1488,7 @@ async fn download_source(
         encoding_cfg
             .subtitle_mode
             .unwrap_or_default(),
+        PlaybackPermissions::for_user(&encoding_cfg, Some(user)),
     )
     .await;
     let mut service = selection.service(ctx, id, None);
@@ -2697,13 +2713,17 @@ async fn videos_stream_inner(
         audio_channels: q
             .audio_channels
             .map(|v| v as u32),
-        audio_stream_index: q
-            .audio_stream_index
-            .map(|v| v as i32)
-            .filter(|&v| v >= 0),
-        subtitle_stream_index: q
-            .subtitle_stream_index
-            .map(|v| v as i32),
+        // ffmpeg maps the probed streams by their place in the file, never
+        // by the client's index (see `InputTrack`).
+        audio_track: media
+            .probe_data
+            .as_ref()
+            .zip(source_audio)
+            .and_then(|(probe, audio)| InputTrack::of(probe, audio)),
+        subtitle_track: media
+            .probe_data
+            .as_ref()
+            .and_then(|probe| InputTrack::subtitle(probe, q.subtitle_stream_index)),
         burn_subtitle: burn_subtitle_prog,
         subtitle_width: None,
         subtitle_height: None,
@@ -3049,7 +3069,16 @@ mod tests {
         let movie = insert_test_source(ctx).await;
         let cfg = crate::api::ServerConfiguration::default();
         let load = async |user: &db::User, id| {
-            SourceSelection::load(ctx, user, id, None, &cfg, Default::default()).await
+            SourceSelection::load(
+                ctx,
+                user,
+                id,
+                None,
+                &cfg,
+                Default::default(),
+                Default::default(),
+            )
+            .await
         };
         let release = Release {
             binge_group: Some("addon|1080p|GROUP".into()),

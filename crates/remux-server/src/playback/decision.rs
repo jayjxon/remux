@@ -15,13 +15,55 @@ use uuid::Uuid;
 /// here so playback negotiation and the endpoints that actually start FFmpeg
 /// cannot disagree about what is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlaybackPermissions {
+pub struct PlaybackPermissions {
     pub remuxing: bool,
     pub video_transcoding: bool,
     pub audio_transcoding: bool,
 }
 
+/// Everything allowed, as with no server setting or user policy against it.
+impl Default for PlaybackPermissions {
+    fn default() -> Self {
+        Self {
+            remuxing: true,
+            video_transcoding: true,
+            audio_transcoding: true,
+        }
+    }
+}
+
 impl PlaybackPermissions {
+    /// Whether playing a source with these transcode `reasons` needs a step
+    /// these permissions turn off: re-encoding its video, converting its
+    /// audio, or (with nothing to re-encode) remuxing it into another
+    /// container. Playback then serves the source as it is, which the
+    /// device can't play. A subtitle burn-in doesn't count: without video
+    /// transcoding playback leaves the subtitle out instead.
+    pub fn forbid(self, reasons: &remux_sdks::remux::TranscodeReasons) -> bool {
+        use remux_sdks::remux::TranscodeReason;
+        let reasons = || {
+            reasons
+                .0
+                .iter()
+                .filter(|reason| {
+                    !matches!(reason, TranscodeReason::SubtitleCodecNotSupported(_))
+                })
+        };
+        let video = reasons().any(|reason| {
+            reason.is_video()
+                || matches!(reason, TranscodeReason::ContainerBitrateExceedsLimit)
+        });
+        let audio = reasons().any(TranscodeReason::is_audio);
+        let remux_only = !video
+            && !audio
+            && reasons()
+                .next()
+                .is_some();
+        (video && !self.video_transcoding)
+            || (audio && !self.audio_transcoding)
+            || (remux_only && !self.remuxing)
+    }
+
     pub(crate) fn for_user(
         encoding: &EncodingOptions,
         user: Option<&db::User>,
@@ -413,6 +455,36 @@ fn build_video_transcode(
                 profile.video_transcoding_profile()
             }
         });
+    // Jellyfin copies audio into a transcode only when the transcoding
+    // profile lists the source codec. Safari's HLS profile has no DTS, so a
+    // copied DTS track would leave its segments unplayable.
+    let source_audio_codec = selected_audio_stream(
+        source,
+        q.audio_stream_index
+            .or(source.default_audio_stream_index),
+    )
+    .and_then(|s| {
+        s.codec
+            .as_deref()
+    });
+    let mut reasons = reasons.clone();
+    let audio_codec = if audio_codec.is_copy()
+        && permissions.audio_transcoding
+        && !crate::api::hls::client_accepts_audio(
+            source_audio_codec,
+            trans_profile.and_then(|p| {
+                p.audio_codec
+                    .as_deref()
+            }),
+        ) {
+        reasons.insert(api::TranscodeReason::AudioCodecNotSupported(format!(
+            "source={}",
+            source_audio_codec.unwrap_or_default()
+        )));
+        CodecTarget::Transcode("aac".into())
+    } else {
+        audio_codec
+    };
     let (container, protocol) = trans_profile
         .map(|p| {
             (
@@ -893,6 +965,63 @@ mod tests {
     }
 
     #[test]
+    fn forbid_names_the_turned_off_step_a_source_needs() {
+        use remux_sdks::remux::{TranscodeReason, TranscodeReasons};
+        let reasons = |list: &[TranscodeReason]| {
+            let mut reasons = TranscodeReasons::default();
+            for reason in list {
+                reasons.insert(reason.clone());
+            }
+            reasons
+        };
+        let container = TranscodeReason::ContainerNotSupported("mkv".to_string());
+        let audio = TranscodeReason::AudioCodecNotSupported("truehd".to_string());
+        let video = TranscodeReason::VideoCodecNotSupported("vc1".to_string());
+        let burn_in = TranscodeReason::SubtitleCodecNotSupported("pgssub".to_string());
+        let all = PlaybackPermissions::default();
+        let none = PlaybackPermissions {
+            remuxing: false,
+            video_transcoding: false,
+            audio_transcoding: false,
+        };
+
+        assert!(!none.forbid(&reasons(&[])), "direct play needs nothing");
+        assert!(
+            !none.forbid(&reasons(&[burn_in.clone()])),
+            "the subtitle is left out"
+        );
+        for list in [
+            vec![container.clone()],
+            vec![audio.clone()],
+            vec![video.clone()],
+            vec![TranscodeReason::ContainerBitrateExceedsLimit],
+        ] {
+            assert!(!all.forbid(&reasons(&list)));
+            assert!(none.forbid(&reasons(&list)));
+        }
+        let no_remuxing = PlaybackPermissions {
+            remuxing: false,
+            ..all
+        };
+        assert!(no_remuxing.forbid(&reasons(&[container.clone(), burn_in])));
+        assert!(
+            !no_remuxing.forbid(&reasons(&[container.clone(), audio.clone()])),
+            "converting the audio rewrites the container anyway"
+        );
+        let no_audio = PlaybackPermissions {
+            audio_transcoding: false,
+            ..all
+        };
+        assert!(no_audio.forbid(&reasons(&[container.clone(), audio])));
+        assert!(!no_audio.forbid(&reasons(&[container.clone(), video.clone()])));
+        let no_video = PlaybackPermissions {
+            video_transcoding: false,
+            ..all
+        };
+        assert!(no_video.forbid(&reasons(&[container, video])));
+    }
+
+    #[test]
     fn remuxing_disabled_by_policy_returns_direct_play() {
         let mut policy = remux_sdks::remux::UserPolicy::default();
         policy.enable_playback_remuxing = false;
@@ -1366,6 +1495,64 @@ mod tests {
             panic!("expected transcode outcome for container remux");
         };
         assert_eq!(outcome.container, "ts");
+    }
+
+    fn dts_outcome(transcode_audio: Vec<remux_sdks::remux::AudioCodec>) -> String {
+        let session =
+            make_session_with_policy(remux_sdks::remux::UserPolicy::default());
+        let mut source = make_video_source(VideoContainer::Mkv);
+        source.media_streams[1].codec = Some("dts".to_string());
+        let mut reasons = api::TranscodeReasons::default();
+        reasons.insert(api::TranscodeReason::ContainerNotSupported(
+            "source=mkv".to_string(),
+        ));
+        let cfg = PlaybackConfig {
+            device_profile: Some(api::DeviceProfile {
+                transcoding_profiles: vec![remux_sdks::remux::TranscodingProfile {
+                    container: Some(VideoContainer::Mp4),
+                    protocol: Some(TranscodingProtocol::Hls),
+                    type_: Some(DlnaProfileType::Video),
+                    audio_codec: Some(transcode_audio),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..base_cfg(EncodingOptions::default())
+        };
+        let TranscodeDecision::Transcode(outcome) = build_transcode_decision(
+            &source,
+            &reasons,
+            None,
+            &force_transcode_query(),
+            &session,
+            &cfg,
+            true,
+        ) else {
+            panic!("an mkv the client cannot play must be transcoded");
+        };
+        outcome.url
+    }
+
+    #[test]
+    fn audio_the_transcoding_profile_does_not_list_is_converted() {
+        use remux_sdks::remux::AudioCodec;
+        let url = dts_outcome(vec![
+            AudioCodec::Aac,
+            AudioCodec::Mp3,
+            AudioCodec::Ac3,
+            AudioCodec::Eac3,
+        ]);
+        assert!(url.contains("AudioCodec=aac"), "{url}");
+        assert!(url.contains("AudioCodecNotSupported"), "{url}");
+    }
+
+    #[test]
+    fn audio_the_transcoding_profile_lists_is_copied() {
+        use remux_sdks::remux::AudioCodec;
+        let url = dts_outcome(vec![AudioCodec::Aac, AudioCodec::Dts]);
+        assert!(url.contains("AudioCodec=copy"), "{url}");
+        let url = dts_outcome(vec![]);
+        assert!(url.contains("AudioCodec=copy"), "{url}");
     }
 
     #[test]

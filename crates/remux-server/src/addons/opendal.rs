@@ -6423,6 +6423,7 @@ mod tests {
             max_items: None,
             tags: vec![],
             collection: false,
+            window: None,
         };
         db::Media {
             id: collection_id,

@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use uuid::{Uuid, uuid};
 
 use crate::{
-    AppState, OptionExt, ResultExt, api,
+    AppState, IntoApiError, OptionExt, ResultExt, api,
     common::{TickUnit, ToRunTimeTicks},
     db,
     db::auth,
@@ -68,7 +68,8 @@ fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
             && !matches!(
                 item.type_,
                 api::MediaType::TvChannel | api::MediaType::Program
-            ),
+            )
+            && !crate::api::playlists::WatchlistPlaylist::is(&item.id),
     );
     let allow_download = user
         .policy
@@ -87,7 +88,10 @@ enum ItemsSource {
 pub struct ItemsQueryResultBuilder {
     items: ItemsSource,
     total_count: i64,
-    session: auth::AuthSession,
+    /// The user the list is for, whose permissions `with_permissions` applies.
+    user: db::User,
+    /// The calling device, whose client `with_client_patches` patches for.
+    device: auth::Device,
     apply_permissions: bool,
     hide_sources: bool,
     /// Per-client override for CollectionType::Mixed. None = leave as Mixed.
@@ -100,14 +104,16 @@ pub struct ItemsQueryResultBuilder {
 
 impl ItemsQueryResultBuilder {
     pub fn with_items(
-        session: auth::AuthSession,
+        user: &db::User,
+        device: &auth::Device,
         media: Vec<db::Media>,
         total_count: i64,
     ) -> Self {
         Self {
             items: ItemsSource::Raw(media),
             total_count,
-            session,
+            user: user.clone(),
+            device: device.clone(),
             apply_permissions: false,
             hide_sources: false,
             mixed_collection_type: None,
@@ -117,14 +123,16 @@ impl ItemsQueryResultBuilder {
     }
 
     pub fn with_dtos(
-        session: auth::AuthSession,
+        user: &db::User,
+        device: &auth::Device,
         dtos: Vec<api::BaseItemDto>,
         total_count: i64,
     ) -> Self {
         Self {
             items: ItemsSource::Dtos(dtos),
             total_count,
-            session,
+            user: user.clone(),
+            device: device.clone(),
             apply_permissions: false,
             hide_sources: false,
             mixed_collection_type: None,
@@ -151,7 +159,6 @@ impl ItemsQueryResultBuilder {
 
     pub fn with_client_patches(mut self) -> Self {
         let client = self
-            .session
             .device
             .jellyfin_client();
         self.hide_sources = client.hide_sources();
@@ -178,7 +185,7 @@ impl ItemsQueryResultBuilder {
         let translations = match &self.items {
             ItemsSource::Raw(media) => {
                 let translations = self
-                    .session
+                    .user
                     .translations(db, media)
                     .await;
                 if self
@@ -203,12 +210,7 @@ impl ItemsQueryResultBuilder {
                         &translations,
                     );
                     if self.apply_permissions {
-                        apply_permissions(
-                            &mut dto,
-                            &self
-                                .session
-                                .user,
-                        );
+                        apply_permissions(&mut dto, &self.user);
                     }
                     dto
                 })
@@ -217,12 +219,7 @@ impl ItemsQueryResultBuilder {
                 if self.apply_permissions {
                     dtos.into_iter()
                         .map(|mut dto| {
-                            apply_permissions(
-                                &mut dto,
-                                &self
-                                    .session
-                                    .user,
-                            );
+                            apply_permissions(&mut dto, &self.user);
                             dto
                         })
                         .collect()
@@ -487,21 +484,22 @@ fn exclude_episodes_from_search(q: &mut api::GetItemsQuery) {
 /// (Deezer `album_kind`). Applies to both live addon results and library hits.
 pub async fn get_items(
     state: AppState,
-    session: auth::AuthSession,
+    user: &db::User,
+    device: &auth::Device,
     mut q: api::GetItemsQuery,
     want_count: bool,
 ) -> Result<ItemsQueryResultBuilder> {
     exclude_episodes_from_search(&mut q);
+    // User data and user-state filters are always the listed user's.
+    q.user_id = Some(user.id);
     if !want_count {
         q.enable_total_record_count = Some(false);
     }
     // Used only by pre-converting paths (search, playlist) that use with_dtos().
     // Raw-media paths delegate hide_sources to with_client_patches() on the builder.
-    let client = session
-        .device
-        .jellyfin_client();
+    let client = device.jellyfin_client();
     let hide_sources = client.hide_sources();
-    let metadata_language = session
+    let metadata_language = user
         .metadata_language(
             &state
                 .ctx
@@ -654,8 +652,7 @@ pub async fn get_items(
                 .into_iter()
                 .partition(|k| is_remote_enabled(&cfg, k));
 
-            let user_remote_enabled = session
-                .user
+            let user_remote_enabled = user
                 .policy
                 .as_ref()
                 .map(|p| p.enable_remote_search)
@@ -678,11 +675,7 @@ pub async fn get_items(
                             s,
                             kind_limit(k, fetch_limit),
                             &state.ctx,
-                            Some(
-                                session
-                                    .user
-                                    .id,
-                            ),
+                            Some(user.id),
                             metadata_language.as_ref(),
                         )
                 })
@@ -799,7 +792,7 @@ pub async fn get_items(
                         .db,
                     &library_q,
                     false,
-                    Some(&session.user),
+                    Some(user),
                     Some(&server_config),
                     None,
                     None,
@@ -808,7 +801,7 @@ pub async fn get_items(
                 .await
                 {
                     Ok(r) => {
-                        let translations = session
+                        let translations = user
                             .translations(
                                 &state
                                     .ctx
@@ -875,7 +868,7 @@ pub async fn get_items(
                         .db,
                     &local_q,
                     false,
-                    Some(&session.user),
+                    Some(user),
                     Some(&server_config),
                     None,
                     None,
@@ -891,7 +884,7 @@ pub async fn get_items(
                             r.records
                                 .len(),
                         ));
-                        let translations = session
+                        let translations = user
                             .translations(
                                 &state
                                     .ctx
@@ -934,7 +927,8 @@ pub async fn get_items(
                 .collect();
 
             return Ok(ItemsQueryResultBuilder::with_dtos(
-                session,
+                user,
+                device,
                 paged_items,
                 total_count,
             )
@@ -959,7 +953,21 @@ pub async fn get_items(
         if parent.kind == db::MediaKind::Playlist {
             // The same check as `GET /Playlists/{id}/Items`: another user's
             // private playlist is not readable by its id.
-            crate::api::playlists::require_playlist_read(parent, &session)?;
+            crate::api::playlists::require_playlist_read(parent, user)?;
+            if let Some(watchlist) =
+                crate::api::playlists::WatchlistPlaylist::of(parent)
+            {
+                let (items, total) = watchlist
+                    .items(&state, user, device, q.clone(), hide_sources)
+                    .await?;
+                return Ok(ItemsQueryResultBuilder::with_dtos(
+                    user, device, items, total,
+                )
+                .with_fields(
+                    q.fields
+                        .clone(),
+                ));
+            }
             let relations = db::MediaRelation::get_playlist_items(
                 &state
                     .ctx
@@ -998,7 +1006,7 @@ pub async fn get_items(
                     &item_ids,
                 )
                 .await?;
-                let translations = session
+                let translations = user
                     .translations(
                         &state
                             .ctx
@@ -1022,11 +1030,13 @@ pub async fn get_items(
                     }
                 }
             }
-            return Ok(ItemsQueryResultBuilder::with_dtos(session, items, total)
-                .with_fields(
-                    q.fields
-                        .clone(),
-                ));
+            return Ok(
+                ItemsQueryResultBuilder::with_dtos(user, device, items, total)
+                    .with_fields(
+                        q.fields
+                            .clone(),
+                    ),
+            );
         }
 
         // collection browse
@@ -1038,18 +1048,13 @@ pub async fn get_items(
                 q.parent_id = Some(parent.id);
                 q.include_item_types = Some(vec![api::MediaType::BoxSet]);
                 q.include_childless = Some(true);
-                q.user_id = Some(
-                    session
-                        .user
-                        .id,
-                );
                 let result = db::Media::get_by_jellyfin_filter(
                     &state
                         .ctx
                         .db,
                     &q,
                     true,
-                    Some(&session.user),
+                    Some(user),
                     Some(&server_config),
                     None,
                     None,
@@ -1057,7 +1062,8 @@ pub async fn get_items(
                 )
                 .await?;
                 return Ok(ItemsQueryResultBuilder::with_items(
-                    session,
+                    user,
+                    device,
                     result.records,
                     result.total_count as i64,
                 )
@@ -1075,11 +1081,6 @@ pub async fn get_items(
                 q.parent_id = None;
                 q.include_item_types = Some(vec![api::MediaType::BoxSet]);
                 q.include_childless = Some(true);
-                q.user_id = Some(
-                    session
-                        .user
-                        .id,
-                );
                 let smart_filter = parent.parse_smart_filter();
                 let result = db::Media::get_by_jellyfin_filter(
                     &state
@@ -1087,7 +1088,7 @@ pub async fn get_items(
                         .db,
                     &q,
                     true,
-                    Some(&session.user),
+                    Some(user),
                     Some(&server_config),
                     smart_filter,
                     None,
@@ -1095,7 +1096,8 @@ pub async fn get_items(
                 )
                 .await?;
                 return Ok(ItemsQueryResultBuilder::with_items(
-                    session,
+                    user,
+                    device,
                     result.records,
                     result.total_count as i64,
                 )
@@ -1107,18 +1109,13 @@ pub async fn get_items(
 
             // Manual collections: use media_relations JOIN via the pre-fetched parent.
             if parent.collection_kind == Some(db::CollectionKind::Manual) {
-                q.user_id = Some(
-                    session
-                        .user
-                        .id,
-                );
                 let result = db::Media::get_by_jellyfin_filter(
                     &state
                         .ctx
                         .db,
                     &q,
                     true,
-                    Some(&session.user),
+                    Some(user),
                     Some(&server_config),
                     None,
                     Some(&parent),
@@ -1126,7 +1123,8 @@ pub async fn get_items(
                 )
                 .await?;
                 return Ok(ItemsQueryResultBuilder::with_items(
-                    session,
+                    user,
+                    device,
                     result.records,
                     result.total_count as i64,
                 )
@@ -1205,12 +1203,6 @@ pub async fn get_items(
             {
                 q.limit = Some(250);
             }
-            q.user_id = Some(
-                session
-                    .user
-                    .id
-                    .clone(),
-            );
 
             // Smart collection: extract stored filter rules so they are applied
             // alongside the Jellyfin query (sort, pagination, user-state, etc.).
@@ -1256,7 +1248,7 @@ pub async fn get_items(
                 &q,
                 q.enable_total_record_count
                     .unwrap_or(true),
-                Some(&session.user),
+                Some(user),
                 Some(&server_config),
                 smart_filter,
                 Some(&parent),
@@ -1282,7 +1274,8 @@ pub async fn get_items(
             }
 
             return Ok(ItemsQueryResultBuilder::with_items(
-                session,
+                user,
+                device,
                 result.records,
                 result.total_count as i64,
             )
@@ -1305,27 +1298,19 @@ pub async fn get_items(
             .take();
     }
 
-    // Always provide user_id so user-state filters work
-    if q.user_id
-        .is_none()
-    {
-        q.user_id = Some(
-            session
-                .user
-                .id,
-        );
-    }
-
+    // A person's page lists their remote titles after the library ones, so it
+    // needs the library count to place them even when no total was asked for.
     let want_total = q
         .enable_total_record_count
-        .unwrap_or(true);
+        .unwrap_or(true)
+        || person_filmography_query(&q).is_some();
     let mut result = db::Media::get_by_jellyfin_filter(
         &state
             .ctx
             .db,
         &q,
         want_total,
-        Some(&session.user),
+        Some(user),
         Some(&server_config),
         None,
         parent.as_ref(),
@@ -1367,7 +1352,7 @@ pub async fn get_items(
                     .db,
                 &q,
                 want_total,
-                Some(&session.user),
+                Some(user),
                 Some(&server_config),
                 None,
                 parent.as_ref(),
@@ -1390,37 +1375,28 @@ pub async fn get_items(
         let limit = q
             .limit
             .map(|l| l as usize);
-        // Without a total, only a short page shows the library ran out.
-        let local_total = if want_total {
-            Some(result.total_count)
-        } else if limit.is_none_or(|l| local_on_page < l) {
-            Some(start + local_on_page)
-        } else {
-            None
-        };
-        if let Some(local_total) = local_total {
-            let (remote, titles) =
-                remote_person_credits(&state, &session, &q, &server_config, person_id)
-                    .await;
-            remote_titles = titles;
-            result.total_count += remote.len();
-            let page: Vec<db::Media> =
-                remote_credits_page(remote, start, limit, local_total, local_on_page)
-                    .collect();
-            // Only the listed stubs can be opened from this page.
-            crate::addons::stash_remote_stubs(&state.ctx, &page);
-            result
-                .records
-                .extend(page);
-        }
+        let local_total = result.total_count;
+        let (remote, titles) =
+            remote_person_credits(&state, user, &q, &server_config, person_id).await;
+        remote_titles = titles;
+        result.total_count += remote.len();
+        let page: Vec<db::Media> =
+            remote_credits_page(remote, start, limit, local_total, local_on_page)
+                .collect();
+        // Only the listed stubs can be opened from this page.
+        crate::addons::stash_remote_stubs(&state.ctx, &page);
+        result
+            .records
+            .extend(page);
     }
 
     // handle details request
     if let Some(ids) = &q.ids {
         if ids.len() == 1 && !q.strict_item_filters {
-            let media = item(
+            let media = item_for_user(
                 state,
-                session.clone(),
+                user,
+                device,
                 ids[0],
                 q.fields
                     .as_deref(),
@@ -1431,17 +1407,23 @@ pub async fn get_items(
             )
             .await?;
             if let Some(media) = media {
-                return Ok(ItemsQueryResultBuilder::with_dtos(session, vec![media], 1)
-                    .with_fields(
-                        q.fields
-                            .clone(),
-                    ));
+                return Ok(ItemsQueryResultBuilder::with_dtos(
+                    user,
+                    device,
+                    vec![media],
+                    1,
+                )
+                .with_fields(
+                    q.fields
+                        .clone(),
+                ));
             }
         }
     }
 
     Ok(ItemsQueryResultBuilder::with_items(
-        session,
+        user,
+        device,
         result.records,
         result.total_count as i64,
     )
@@ -1515,13 +1497,12 @@ fn person_filmography_query(q: &api::GetItemsQuery) -> Option<Uuid> {
 /// their titles in the reader's language.
 async fn remote_person_credits(
     state: &AppState,
-    session: &auth::AuthSession,
+    user: &db::User,
     q: &api::GetItemsQuery,
     cfg: &api::ServerConfiguration,
     person_id: Uuid,
 ) -> (Vec<db::Media>, HashMap<Uuid, String>) {
-    let user_remote_enabled = session
-        .user
+    let user_remote_enabled = user
         .policy
         .as_ref()
         .map_or(true, |p| p.enable_remote_search);
@@ -1557,7 +1538,7 @@ async fn remote_person_credits(
     if person.kind != db::MediaKind::Person {
         return Default::default();
     }
-    let language = session
+    let language = user
         .metadata_language(
             &state
                 .ctx
@@ -1567,16 +1548,7 @@ async fn remote_person_credits(
     let (mut credits, mut titles) = state
         .ctx
         .addons
-        .person_credits(
-            &person,
-            &state.ctx,
-            Some(
-                session
-                    .user
-                    .id,
-            ),
-            language.as_ref(),
-        )
+        .person_credits(&person, &state.ctx, Some(user.id), language.as_ref())
         .await;
     credits.retain(|m| wanted(&m.kind));
     titles.retain(|id, _| {
@@ -1618,6 +1590,7 @@ fn countdown_label(days: i64) -> String {
 pub async fn items_flat(
     State(state): State<AppState>,
     session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Query(mut q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
     // Jellyfin ignores the MediaTypes query parameter for this request.
@@ -1644,12 +1617,6 @@ pub async fn items_flat(
                     filters.push(api::ItemFilter::IsUnplayed);
                 }
                 q.filters = Some(filters);
-                q.user_id = Some(
-                    session
-                        .user
-                        .id
-                        .clone(),
-                );
             }
             if parent.collection_latest_sort_digital == Some(true) {
                 q.sort_by = Some(vec![api::ItemSortBy::DigitalReleaseDate]);
@@ -1690,7 +1657,7 @@ pub async fn items_flat(
         q.sort_by = Some(vec![api::ItemSortBy::DateCreated]);
         q.sort_order = Some(vec![api::SortOrder::Descending]);
     }
-    let items = get_items(state.clone(), session.clone(), q, false)
+    let items = get_items(state.clone(), &user, &session.device, q, false)
         .await?
         .with_permissions()
         .with_client_patches()
@@ -1707,6 +1674,7 @@ pub async fn items_flat(
 pub async fn items(
     State(state): State<AppState>,
     session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
     // Jellyfin lists the root (the user's views) when nothing narrows the query,
@@ -1723,19 +1691,20 @@ pub async fn items(
         && q.media_types
             .is_none()
     {
-        return Ok(super::users::userviews(
-            State(state),
-            session,
-            Query(super::users::UserViewsQuery {
+        return Ok(super::users::user_views(
+            &state,
+            &user,
+            &session.device,
+            super::users::UserViewsQuery {
                 include_hidden: None,
-            }),
+            },
         )
         .await?
         .into_response());
     }
 
     //trace!(?q);
-    let items = get_items(state.clone(), session.clone(), q.clone(), true)
+    let items = get_items(state.clone(), &user, &session.device, q.clone(), true)
         .await?
         .preload_playlist_runtimes(
             &state
@@ -1805,6 +1774,18 @@ pub async fn items_ancestors(
     ))
 }
 
+/// The seeded watchlist playlist is shared by every user, so it can't be deleted.
+fn refuse_watchlist_delete(ids: &[Uuid]) -> Result<()> {
+    if ids
+        .iter()
+        .any(crate::api::playlists::WatchlistPlaylist::is)
+    {
+        return Err(anyhow::anyhow!("The watchlist playlist can't be deleted")
+            .context_forbidden("The watchlist playlist can't be deleted"));
+    }
+    Ok(())
+}
+
 /// Delete a media item
 #[delete("/items/{id}")]
 pub async fn delete_item(
@@ -1812,6 +1793,7 @@ pub async fn delete_item(
     _session: auth::AdminSession,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
+    refuse_watchlist_delete(std::slice::from_ref(&id))?;
     db::Media::delete(
         &state
             .ctx
@@ -1823,6 +1805,43 @@ pub async fn delete_item(
         .ctx
         .signals
         .emit(crate::signals::Event::LibraryChanged);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[query]
+#[derive(Debug)]
+pub struct DeleteItemsQuery {
+    #[serde(default)]
+    pub ids: remux_sdks::CommaSeparatedList<Uuid>,
+}
+
+/// Delete several media items at once (`DELETE /Items?ids=a,b,c`).
+///
+/// Clients are told to refetch once for the whole batch, instead of once per
+/// item as with repeated `DELETE /Items/{id}` calls.
+#[delete("/items")]
+pub async fn delete_items(
+    State(state): State<AppState>,
+    _session: auth::AdminSession,
+    Query(q): Query<DeleteItemsQuery>,
+) -> Result<StatusCode> {
+    let ids: Vec<Uuid> = q
+        .ids
+        .to_vec();
+    refuse_watchlist_delete(&ids)?;
+    let deleted = db::Media::delete_many(
+        &state
+            .ctx
+            .db,
+        &ids,
+    )
+    .await?;
+    if deleted > 0 {
+        state
+            .ctx
+            .signals
+            .emit(crate::signals::Event::LibraryChanged);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2452,16 +2471,6 @@ pub async fn items_counts(
     Ok(Json(item_counts))
 }
 
-pub async fn item(
-    state: AppState,
-    session: auth::AuthSession,
-    id: Uuid,
-    fields: Option<&[api::ItemFields]>,
-    resolve_sources: bool,
-) -> Result<Option<api::BaseItemDto>> {
-    item_for_user(state, session, id, fields, None, resolve_sources).await
-}
-
 /// Query for the single-item routes (`/Items/{id}`, `/Users/{u}/Items/{id}`).
 /// Jellyfin ignores `Fields` there and always returns every field, including
 /// `MediaSources`, and clients rely on that. `RemuxSkipSources` is Remux's own
@@ -2513,12 +2522,14 @@ async fn rank_item_sources(
     .await;
 }
 
-async fn item_for_user(
+/// The item as `user` sees it (user data, policy, preferences), with its
+/// sources ranked for the calling `device`.
+pub async fn item_for_user(
     state: AppState,
-    session: auth::AuthSession,
+    user: &db::User,
+    device: &auth::Device,
     id: Uuid,
     fields: Option<&[api::ItemFields]>,
-    target_user_id: Option<Uuid>,
     want_streams: bool,
 ) -> Result<Option<api::BaseItemDto>> {
     let server_config = db::Settings::get_config_or_default(
@@ -2587,13 +2598,7 @@ async fn item_for_user(
                     &state
                         .ctx
                         .store,
-                    UserId(
-                        target_user_id.unwrap_or(
-                            session
-                                .user
-                                .id,
-                        ),
-                    ),
+                    UserId(user.id),
                     StreamGroupId(m.id),
                 )
                 .context_not_found("stream group not yet associated with an item")?
@@ -2624,13 +2629,7 @@ async fn item_for_user(
             include_child_count: true,
             include_recursive_item_count: fields
                 .is_some_and(|f| f.contains(&api::ItemFields::RecursiveItemCount)),
-            user_id: Some(
-                target_user_id.unwrap_or(
-                    session
-                        .user
-                        .id,
-                ),
-            ),
+            user_id: Some(user.id),
             ..Default::default()
         },
     )
@@ -2645,7 +2644,7 @@ async fn item_for_user(
             &state
                 .ctx
                 .db,
-            &session.user,
+            user,
         )
         .await?
     {
@@ -2671,9 +2670,7 @@ async fn item_for_user(
         &state
             .ctx
             .db,
-        &session
-            .user
-            .id,
+        &user.id,
         &media.id,
     )
     .await;
@@ -2688,8 +2685,7 @@ async fn item_for_user(
     // pass further down use the same user config — language defaults must apply
     // even when the user has never saved a configuration (NULL for brand-new
     // users), so the server's global metadata language is the fallback.
-    let user_cfg = session
-        .user
+    let user_cfg = user
         .configuration
         .as_ref()
         .map(|c| {
@@ -2698,20 +2694,19 @@ async fn item_for_user(
         .unwrap_or_default();
     let persisted_device_profile =
         crate::jellyfin_client::merge_device_profile_subtitles(
-            &session.device,
-            session
-                .device
-                .parsed_device_profile(),
+            device,
+            device.parsed_device_profile(),
         );
     let ranking_ctx = SourceRankingContext {
+        permissions: crate::playback::decision::PlaybackPermissions::for_user(
+            &encoding_cfg,
+            Some(user),
+        ),
         mode: server_config
             .sort_media_sources
             .unwrap_or_default(),
         device_profile: persisted_device_profile.as_ref(),
-        is_4k_capable: session
-            .device
-            .is_4k_capable
-            == Some(true),
+        is_4k_capable: device.is_4k_capable == Some(true),
         subtitle_mode,
         explicit_subtitle_index: None,
         // MaxStaticBitrate is the most this device takes of a file as it is,
@@ -2730,11 +2725,7 @@ async fn item_for_user(
                 .min()
             })
             .into_iter()
-            .chain(
-                session
-                    .user
-                    .bitrate_limit(),
-            )
+            .chain(user.bitrate_limit())
             .min(),
     };
     let sort_groups = server_config
@@ -2753,21 +2744,12 @@ async fn item_for_user(
         let _ = state
             .ctx
             .addons
-            .refresh_streams(
-                &mut media,
-                &state.ctx,
-                Some(
-                    session
-                        .user
-                        .id,
-                ),
-            )
+            .refresh_streams(&mut media, &state.ctx, Some(user.id))
             .await
             .log_err("failed to refresh sources");
     }
 
-    let user_stream_filter = session
-        .user
+    let user_stream_filter = user
         .policy
         .as_ref()
         .and_then(|p| {
@@ -2814,11 +2796,7 @@ async fn item_for_user(
                         &state
                             .ctx
                             .db,
-                        Some(
-                            session
-                                .user
-                                .id,
-                        ),
+                        Some(user.id),
                     )
                     .await,
             );
@@ -2870,11 +2848,7 @@ async fn item_for_user(
                     &state
                         .ctx
                         .store,
-                    UserId(
-                        session
-                            .user
-                            .id,
-                    ),
+                    UserId(user.id),
                     StreamGroupId(gid),
                     ItemId(media.id),
                 );
@@ -2947,7 +2921,7 @@ async fn item_for_user(
                 &state
                     .ctx
                     .db,
-                &session.user,
+                user,
             )
             .await?;
     } else if want_streams && media.kind == db::MediaKind::Track {
@@ -2963,11 +2937,7 @@ async fn item_for_user(
                         &state
                             .ctx
                             .db,
-                        Some(
-                            session
-                                .user
-                                .id,
-                        ),
+                        Some(user.id),
                     )
                     .await,
             );
@@ -3019,11 +2989,7 @@ async fn item_for_user(
                     &state
                         .ctx
                         .store,
-                    UserId(
-                        session
-                            .user
-                            .id,
-                    ),
+                    UserId(user.id),
                     StreamGroupId(gid),
                     ItemId(media.id),
                 );
@@ -3061,7 +3027,7 @@ async fn item_for_user(
                 &state
                     .ctx
                     .db,
-                &session.user,
+                user,
             )
             .await?;
     }
@@ -3073,7 +3039,7 @@ async fn item_for_user(
                 .db,
         )
         .await?;
-    let translations = session
+    let translations = user
         .translations(
             &state
                 .ctx
@@ -3154,15 +3120,7 @@ async fn item_for_user(
             state
                 .ctx
                 .addons
-                .fetch_local_subtitles(
-                    &mut item,
-                    &state.ctx,
-                    Some(
-                        session
-                            .user
-                            .id,
-                    ),
-                )
+                .fetch_local_subtitles(&mut item, &state.ctx, Some(user.id))
                 .await
         };
         if let Some(ref mut sources) = base_item.media_sources {
@@ -3192,8 +3150,7 @@ async fn item_for_user(
                     start,
                     &sidecars,
                     media.id,
-                    session
-                        .device
+                    device
                         .access_token
                         .expose(),
                 );
@@ -3238,14 +3195,12 @@ async fn item_for_user(
     {
         if let Some(device_profile) = persisted_device_profile.as_ref() {
             let ranking = SourceRankingContext {
+                permissions: ranking_ctx.permissions,
                 mode: server_config
                     .sort_media_sources
                     .unwrap_or_default(),
                 device_profile: Some(device_profile),
-                is_4k_capable: session
-                    .device
-                    .is_4k_capable
-                    == Some(true),
+                is_4k_capable: device.is_4k_capable == Some(true),
                 subtitle_mode,
                 explicit_subtitle_index: None,
                 max_bitrate: device_profile.max_streaming_bitrate,
@@ -3377,8 +3332,7 @@ async fn item_for_user(
             "/videos/{}/master.m3u8?MediaSourceId={}&VideoCodec=copy&AudioCodec=aac&ApiKey={}",
             media.id,
             media.id,
-            session
-                .device
+            device
                 .access_token
                 .expose()
         );
@@ -3507,7 +3461,7 @@ async fn item_for_user(
         base_item.can_download = Some(false);
     }
 
-    apply_permissions(&mut base_item, &session.user);
+    apply_permissions(&mut base_item, user);
     Ok(Some(base_item))
 }
 
@@ -3522,7 +3476,7 @@ pub async fn items_livetv(_session: auth::AuthSession) -> Result<impl IntoRespon
 pub async fn items_get(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    auth::TargetUser(target): auth::TargetUser,
+    auth::TargetUser(user): auth::TargetUser,
     Path(id): Path<Uuid>,
     Query(q): Query<api::GetItemsQuery>,
     Query(single): Query<SingleItemQuery>,
@@ -3530,11 +3484,11 @@ pub async fn items_get(
     return Ok(Json(
         item_for_user(
             state,
-            session,
+            &user,
+            &session.device,
             id,
             q.fields
                 .as_deref(),
-            Some(target.id),
             !single.remux_skip_sources,
         )
         .await?
@@ -3569,10 +3523,11 @@ pub async fn items_suggestions(
 pub async fn persons(
     State(state): State<AppState>,
     session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Query(mut q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
     q.include_item_types = Some(vec![api::MediaType::Person]);
-    let items = get_items(state.clone(), session.clone(), q.clone(), true)
+    let items = get_items(state.clone(), &user, &session.device, q.clone(), true)
         .await?
         .with_permissions()
         .with_client_patches()
@@ -3899,7 +3854,8 @@ fn parse_collection_type(s: &str) -> Option<db::CollectionMediaKind> {
 #[get("/genres")]
 pub async fn genres(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
     let parent = if let Some(pid) = q.parent_id {
@@ -3968,14 +3924,8 @@ pub async fn genres(
         .as_deref()
         .map(|f| f.contains(&api::ItemFields::ItemCounts))
         .unwrap_or(false);
-    let favorite = favorite_user_state(
-        &q,
-        session
-            .user
-            .id,
-    );
-    let policy = session
-        .user
+    let favorite = favorite_user_state(&q, user.id);
+    let policy = user
         .policy
         .as_ref();
 
@@ -4011,11 +3961,7 @@ pub async fn genres(
                         .as_ref()
                 })
                 .cloned(),
-            user_id: Some(
-                session
-                    .user
-                    .id,
-            ),
+            user_id: Some(user.id),
             sort_by: q
                 .sort_by
                 .unwrap_or_default(),
@@ -4024,7 +3970,7 @@ pub async fn genres(
                 .unwrap_or_default(),
             user_state: favorite,
             title_contains: q.search_term,
-            metadata_language: session
+            metadata_language: user
                 .metadata_language(
                     &state
                         .ctx
@@ -4036,7 +3982,7 @@ pub async fn genres(
     )
     .await?;
 
-    let translations = session
+    let translations = user
         .translations(
             &state
                 .ctx
@@ -4083,7 +4029,8 @@ pub fn favorite_user_state(
 #[get("/musicgenres")]
 pub async fn music_genres(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    _session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
     let genre_related_kinds = if q
@@ -4103,8 +4050,7 @@ pub async fn music_genres(
         .as_deref()
         .map(|f| f.contains(&api::ItemFields::ItemCounts))
         .unwrap_or(false);
-    let policy = session
-        .user
+    let policy = user
         .policy
         .as_ref();
 
@@ -4137,11 +4083,7 @@ pub async fn music_genres(
                         .as_ref()
                 })
                 .cloned(),
-            user_id: Some(
-                session
-                    .user
-                    .id,
-            ),
+            user_id: Some(user.id),
             sort_by: q
                 .sort_by
                 .unwrap_or_default(),
@@ -4154,7 +4096,7 @@ pub async fn music_genres(
     )
     .await?;
 
-    let translations = session
+    let translations = user
         .translations(
             &state
                 .ctx
@@ -4363,19 +4305,26 @@ pub async fn items_metadata_editor(
 #[query]
 #[derive(Debug, Default)]
 pub struct GetSimilarItemsQuery {
-    pub user_id: Option<Uuid>,
     pub limit: Option<u32>,
     pub start_index: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "remux_sdks::remux::deserialize_separated_str"
+    )]
     pub fields: Option<Vec<api::ItemFields>>,
 }
 
 #[get("/items/{id}/similar")]
 pub async fn items_similar(
     State(state): State<AppState>,
-    session: auth::AuthSession,
-    PlayableItemId { id, .. }: PlayableItemId,
+    auth::TargetUser(user): auth::TargetUser,
+    Path(requested): Path<Uuid>,
     Query(q): Query<GetSimilarItemsQuery>,
 ) -> Result<impl IntoResponse> {
+    // A stream group's title is the one the named user browsed it under.
+    let id =
+        MediaResolveService::playable_item_id(&state.ctx, UserId(user.id), requested)
+            .await;
     let limit = q
         .limit
         .unwrap_or(12)
@@ -4389,7 +4338,7 @@ pub async fn items_similar(
             .ctx
             .db,
         &id,
-        &session.user,
+        &user,
         limit,
         offset,
     )
@@ -4410,13 +4359,7 @@ pub async fn items_similar(
         .collect();
     let filter = db::MediaFilter {
         id: Some(ids),
-        user_id: q
-            .user_id
-            .or(Some(
-                session
-                    .user
-                    .id,
-            )),
+        user_id: Some(user.id),
         include_user_state: true,
         include_relations: api::fields_include_relations(
             q.fields
@@ -4439,7 +4382,7 @@ pub async fn items_similar(
         &filter,
     )
     .await?;
-    let translations = session
+    let translations = user
         .translations(
             &state
                 .ctx
@@ -5250,6 +5193,26 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn batch_delete_refuses_the_watchlist_playlist() {
+        use super::refuse_watchlist_delete;
+        use axum::response::IntoResponse;
+        let other = uuid::Uuid::new_v4();
+        assert!(refuse_watchlist_delete(&[other]).is_ok());
+        assert!(refuse_watchlist_delete(&[]).is_ok());
+        for ids in [
+            vec![crate::db::WATCHLIST_PLAYLIST_ID],
+            vec![other, crate::db::WATCHLIST_PLAYLIST_ID],
+        ] {
+            let err = refuse_watchlist_delete(&ids).unwrap_err();
+            assert_eq!(
+                err.into_response()
+                    .status(),
+                axum::http::StatusCode::FORBIDDEN
+            );
+        }
+    }
+
+    #[test]
     fn person_filmography_query_is_one_person_without_other_filters() {
         use super::person_filmography_query;
         use crate::api;
@@ -6046,6 +6009,73 @@ mod tests {
             .await
             .json();
         assert_eq!(detail["Name"], "Spirited Away");
+    }
+
+    #[tokio::test]
+    async fn translated_reader_can_filter_items_by_genre_name() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user_id = get_user_id(
+            &server,
+            auth.to_str()
+                .unwrap(),
+        )
+        .await;
+        add_reader(db, "es").await;
+
+        let movie = insert_media(db, "Heat", db::MediaKind::Movie, "tt0113277").await;
+        sqlx::query("UPDATE media SET digital_released_at = released_at WHERE id = ?")
+            .bind(movie.id)
+            .execute(db)
+            .await
+            .unwrap();
+        add_genre(db, movie.id, "Action").await;
+        let es: remux_sdks::remux::MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+        let genre_id =
+            crate::common::stable_media_uuid(&db::MediaKind::Genre, "action");
+        db::MediaTranslation::upsert_provider(
+            db,
+            &[(
+                genre_id,
+                db::TranslatedText {
+                    language: es,
+                    title: Some("Acción".into()),
+                    description: None,
+                    primary_image: None,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "es" } }))
+            .await;
+
+        for genre in ["Acción", "Action"] {
+            let res = server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param("Genres", genre)
+                .add_query_param("IncludeItemTypes", "Movie")
+                .add_query_param("Recursive", "true")
+                .await;
+            res.assert_status_ok();
+            let body: serde_json::Value = res.json();
+            let names: Vec<&str> = body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|i| i["Name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["Heat"], "{genre}");
+        }
     }
 
     #[tokio::test]
@@ -7022,6 +7052,66 @@ mod tests {
                 "{path}: {items}"
             );
         }
+    }
+
+    /// `SeriesStatus` narrows `/Items` to series with any of the given
+    /// statuses, as Jellyfin's does.
+    #[tokio::test]
+    async fn items_filter_by_series_status() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        for (title, imdb, status) in [
+            ("Running Show", "tt9100001", db::MediaStatus::Continuing),
+            ("Finished Show", "tt9100002", db::MediaStatus::Ended),
+            ("Coming Show", "tt9100003", db::MediaStatus::Unreleased),
+        ] {
+            let mut series = insert_media(db, title, db::MediaKind::Series, imdb).await;
+            series.status = Some(status);
+            series
+                .save(db)
+                .await
+                .unwrap();
+        }
+        let names = |filter: &'static str| {
+            let request = server
+                .get(&format!(
+                    "/items?IncludeItemTypes=Series&Recursive=true&SortBy=SortName&{filter}"
+                ))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+                );
+            async move {
+                let body: serde_json::Value = request
+                    .await
+                    .json();
+                body["Items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        item["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        assert_eq!(names("SeriesStatus=Ended").await, ["Finished Show"]);
+        assert_eq!(names("SeriesStatus=Continuing").await, ["Running Show"]);
+        assert_eq!(
+            names("SeriesStatus=Continuing,Ended").await,
+            ["Finished Show", "Running Show"]
+        );
+        // The TypeScript SDK sends a list as repeated camel-case keys.
+        assert_eq!(
+            names("seriesStatus=Continuing&seriesStatus=Ended").await,
+            ["Finished Show", "Running Show"]
+        );
     }
 
     #[tokio::test]
@@ -11296,6 +11386,105 @@ mod tests {
         assert!(held("tmdb:13"));
     }
 
+    /// Without a total record count, a person page still pages through the
+    /// remote credits: the library part used to be taken as filling every
+    /// earlier page, so each page after the first listed the first stubs
+    /// again.
+    #[tokio::test]
+    async fn person_page_pages_remote_credits_without_a_total() {
+        let tmdb = httpmock::MockServer::start_async().await;
+        tmdb.mock(|when, then| {
+            when.path("/person/34/combined_credits");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "cast": [
+                        { "id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-06-23", "popularity": 50.0 },
+                        { "id": 129, "media_type": "movie", "title": "Spirited Away", "release_date": "2001-07-20", "popularity": 40.0 },
+                        { "id": 680, "media_type": "movie", "title": "Pulp Fiction", "release_date": "1994-09-10", "popularity": 30.0 }
+                    ],
+                    "crew": []
+                }));
+        });
+        let (server, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let token = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+            )
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await
+            .json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let ctx = &guard.0;
+        let external_ids = db::ExternalIds {
+            tmdb: Some(34),
+            ..Default::default()
+        };
+        let mut person = db::Media {
+            id: Uuid::from(&db::MediaIdRaw {
+                kind: db::MediaKind::Person,
+                external_ids: external_ids.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Tom Hanks".into(),
+            kind: db::MediaKind::Person,
+            external_ids,
+            ..Default::default()
+        };
+        person
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let mut names = Vec::new();
+        for start in 0..4 {
+            let page: serde_json::Value = server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param(
+                    "PersonIds",
+                    person
+                        .id
+                        .to_string(),
+                )
+                .add_query_param("Recursive", "true")
+                .add_query_param("EnableTotalRecordCount", "false")
+                .add_query_param("StartIndex", start.to_string())
+                .add_query_param("Limit", "1")
+                .await
+                .json();
+            names.extend(
+                page["Items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| {
+                        i["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    }),
+            );
+        }
+        assert_eq!(names, ["Spirited Away", "Pulp Fiction", "Forrest Gump"]);
+    }
+
     /// Dropping POST /items/{id} part-way (the client disconnects or times
     /// out, so the handler future is dropped) must leave the old People or
     /// the new ones, never none. The delete and the insert used to be
@@ -11698,6 +11887,55 @@ mod tests {
             .assert_status(http::StatusCode::BAD_REQUEST);
     }
 
+    /// Similar reads `Fields` as a comma-separated list, as Jellyfin does, so a
+    /// client asking for its usual card fields gets each title's genres.
+    #[tokio::test]
+    async fn similar_reads_a_comma_separated_fields_list() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let seed =
+            insert_media(db, "Seed Movie", db::MediaKind::Movie, "tt9000011").await;
+        let other =
+            insert_media(db, "Other Movie", db::MediaKind::Movie, "tt9000012").await;
+        add_genre(db, seed.id, "Drama").await;
+        add_genre(db, other.id, "Drama").await;
+        for fields in [
+            "Genres",
+            "Genres,Overview",
+            "PrimaryImageAspectRatio,Overview,Genres",
+        ] {
+            let body: serde_json::Value = server
+                .get(&format!(
+                    "/items/{}/similar?Fields={fields}&Limit=20",
+                    seed.id
+                ))
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .await
+                .json();
+            let items = body["Items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let item = items
+                .iter()
+                .find(|i| i["Name"] == "Other Movie")
+                .unwrap_or_else(|| {
+                    panic!("Other Movie missing for Fields={fields}: {body}")
+                });
+            assert_eq!(
+                item["Genres"],
+                serde_json::json!(["Drama"]),
+                "Fields={fields}"
+            );
+        }
+    }
+
     async fn set_policy_filter(db: &sqlx::SqlitePool, filter: CollectionFilter) {
         let mut user = db::User::get_by_username(db, "test")
             .await
@@ -12041,5 +12279,81 @@ mod tests {
                 .json();
             assert!(!has_real_source(&fast), "{path}: {fast}");
         }
+    }
+
+    /// `DELETE /Items?ids=` removes every listed item and tells connected
+    /// clients to refetch once, not once per item.
+    #[tokio::test]
+    async fn batch_delete_removes_items_and_sends_one_library_changed() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let now = Utc::now().naive_utc();
+        let mut ids = Vec::new();
+        for (title, kind) in [
+            ("Person A", db::MediaKind::Person),
+            ("Person B", db::MediaKind::Person),
+            ("Studio C", db::MediaKind::Studio),
+        ] {
+            let mut m = db::Media {
+                id: Uuid::new_v4(),
+                title: title.to_string(),
+                kind,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            m.save(db)
+                .await
+                .unwrap();
+            ids.push(m.id);
+        }
+        let kept = insert_media(db, "Heat", db::MediaKind::Movie, "tt0113277").await;
+
+        let mut clients = guard
+            .0
+            .ws_tx
+            .subscribe();
+        let list = ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        server
+            .delete("/items")
+            .add_query_param("ids", &list)
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+
+        for id in &ids {
+            assert!(
+                db::Media::get_by_id(db, id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            db::Media::get_by_id(db, &kept.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // The websocket subscriber forwards events on a spawned task.
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut library_changed = 0;
+        while let Ok(Ok(event)) =
+            tokio::time::timeout_at(deadline, clients.recv()).await
+        {
+            if matches!(event, crate::ws::WsEvent::LibraryChanged) {
+                library_changed += 1;
+            }
+        }
+        assert_eq!(library_changed, 1);
     }
 }
