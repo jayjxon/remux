@@ -1,0 +1,21 @@
+name: Captions Test Image
+
+# build a throwaway multi-arch image of the captions branch for live testing:
+# ghcr.io/jayjxon/remux:captions-test . Triggered by pushing this branch only.
+on:
+  push:
+    branches:
+      - test/captions-image
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      version: captions-test
+      docker_tags: "-t ghcr.io/jayjxon/remux:captions-test"
+      desktop: false
+    secrets: inherit
