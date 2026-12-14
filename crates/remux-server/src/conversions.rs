@@ -1466,4 +1466,52 @@ mod tests {
         );
         assert_eq!(output["TrackEvents"][1]["Text"], "World");
     }
+
+    #[test]
+    fn media_source_info_from_media_falls_back_to_stream_info_size() {
+        let with_probe_no_size = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(4_200_000_000),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                size: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(with_probe_no_size);
+        assert_eq!(info.size, Some(4_200_000_000));
+
+        let without_probe = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(1_500_000_000),
+                ..Default::default()
+            }),
+            probe_data: None,
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(without_probe);
+        assert_eq!(info.size, Some(1_500_000_000));
+
+        let probe_size_wins = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            stream_info: Some(crate::stream::StreamInfo {
+                size: Some(1_500_000_000),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                size: Some(1_500_123_456),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = api::MediaSourceInfo::from(probe_size_wins);
+        assert_eq!(info.size, Some(1_500_123_456));
+    }
 }
