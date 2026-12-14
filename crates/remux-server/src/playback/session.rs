@@ -209,6 +209,9 @@ pub struct TranscodeSession {
     /// Stream index of the audio track the session actually maps, which is the
     /// source's default when the client named none.
     pub source_audio_index: Option<i32>,
+    /// The same track's ordinal among the input's audio streams; the `-map`
+    /// spec is built from this so streams of other types cannot shift it.
+    pub source_audio_ordinal: Option<u32>,
     /// The segment container chosen from the client's profile (see
     /// `SegmentContainer::for_client`), or `None` for the HEVC rule of
     /// `SegmentContainer::for_codecs`.
@@ -311,6 +314,7 @@ impl TranscodeSession {
             audio_stream_index,
             audio_channels: None,
             source_audio_index: None,
+            source_audio_ordinal: None,
             segment_container: None,
             input_is_hls: false,
             subtitle_stream_index,
