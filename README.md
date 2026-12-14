@@ -83,6 +83,10 @@ File logging is enabled by default and writes daily rolling logs under `<data_di
 
 The dashboard log endpoint requires an administrator session and redacts common credential-shaped values, but arbitrary log content can still contain sensitive information. Treat logs as sensitive and do not rely on redaction as a complete secret scanner.
 
+### Download spool
+
+HLS downloads are spooled under `<data_dir>/transcode_sessions/downloads` (or the temp-dir fallback when that is not writable) and served from there on repeat requests. Completed spool files are evicted once they are older than three days, checked whenever a download is served or started; spools still being written, and the file a request is about to serve, are never removed. Configure the retention with `spool_retention_days` (`SPOOL_RETENTION_DAYS`; `0` disables eviction) through the normal Remux config system.
+
 ### Anonymous analytics
 
 At startup and then once a day, Remux sends anonymous analytics: a hash of the server's random id, the Remux version, the OS and CPU architecture, how many movies, series, audio tracks and live TV channels the library has, and whether RemuxDB is enabled. Nothing about users, titles or playback is sent. Set `ANALYTICS_ENABLED=false` to turn it off.
