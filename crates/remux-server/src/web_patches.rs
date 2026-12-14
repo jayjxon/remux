@@ -105,6 +105,39 @@ pub static JS: &str = r#"
   };
 }());
 
+// Safari/iOS plays live HLS through /live.m3u8: jellyfin-web prefetches that
+// variant playlist (to start the transcode before handing Safari a URL) and
+// then gives it to the native player. A variant playlist cannot carry
+// EXT-X-MEDIA subtitle renditions, so a selected HLS subtitle is silently
+// dropped there. The prefetch has already started the transcode when the
+// player's src is assigned, so load the master for the actual playback: it
+// lists the same variant plus the subtitle renditions. Only when a subtitle
+// was asked for, so ordinary live playback keeps the direct variant.
+(function () {
+  function remuxSubtitleMasterUrl(url) {
+    if (typeof url !== 'string') return url;
+    if (!/\/videos\/[^/?#]+\/live\.m3u8/i.test(url)) return url;
+    var selected = /[?&]SubtitleStreamIndex=(-?\d+)/i.exec(url);
+    var hlsMethod = /[?&]SubtitleMethod=Hls\b/i.test(url);
+    if (!hlsMethod && !(selected && parseInt(selected[1], 10) >= 0)) return url;
+    return url.replace(/\/live\.m3u8/i, '/master.m3u8');
+  }
+
+  try {
+    var src = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    if (!src || !src.set) return;
+    Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+      configurable: true,
+      enumerable: src.enumerable,
+      get: src.get,
+      set: function (value) {
+        try { value = remuxSubtitleMasterUrl(value); } catch (e) {}
+        return src.set.call(this, value);
+      }
+    });
+  } catch (e) {}
+}());
+
 // Async MediaSources loader for the item details page.
 // Patches ApiClient.prototype.getItem (available via window.ApiClient) to skip
 // stream loading on the initial fetch (RemuxSkipSources=true), making the server
@@ -708,6 +741,18 @@ mod tests {
         assert!(JS.contains("f._remuxItemId = capturedIdNoDash;"));
         assert!(JS.contains("if (isCurrentPage() && pageShowsItem()) {"));
         assert!(JS.contains("return self.getJSON(baseUrl);"));
+    }
+
+    #[test]
+    fn ios_live_playback_keeps_the_master_when_a_subtitle_is_selected() {
+        assert!(JS.contains("function remuxSubtitleMasterUrl(url)"));
+        assert!(JS.contains("/\\/videos\\/[^/?#]+\\/live\\.m3u8/i.test(url)"));
+        assert!(JS.contains("SubtitleStreamIndex=(-?\\d+)"));
+        assert!(JS.contains("SubtitleMethod=Hls"));
+        assert!(JS.contains("url.replace(/\\/live\\.m3u8/i, '/master.m3u8')"));
+        assert!(JS.contains(
+            "Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')"
+        ));
     }
 
     #[test]
