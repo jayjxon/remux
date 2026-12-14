@@ -1532,7 +1532,7 @@ fn is_image_subtitle_filename(path: &str) -> bool {
 /// Returns the renditions, the `DEFAULT` stream index, and the
 /// probe snapshot embedded renditions extract from.
 #[allow(clippy::too_many_arguments)]
-async fn subtitle_renditions_for(
+pub(crate) async fn subtitle_renditions_for(
     state: &AppState,
     media: &db::Media,
     device_id: &str,
@@ -2164,6 +2164,21 @@ fn subtitle_session(
         .map(|session| (psid.clone(), session))
 }
 
+/// The rendition snapshot of a DirectPlay HLS session served through remux,
+/// by the same PlaySessionId capability (no transcode exists there).
+fn upstream_rendition_session(
+    state: &AppState,
+    q: &api::HlsVideoQuery,
+) -> Option<std::sync::Arc<crate::playback::session::UpstreamRenditionSession>> {
+    let psid = q
+        .play_session_id
+        .as_ref()?;
+    state
+        .ctx
+        .store
+        .get(crate::store_keys::upstream_renditions(psid))
+}
+
 /// HLS subtitle rendition playlist for one of the session's tracks
 /// (Jellyfin precedent: static 30s WebVTT segments over the whole
 /// runtime; see `engine::generate_subtitle_playlist`).
@@ -2173,18 +2188,49 @@ pub async fn hls_subtitle_playlist(
     Path((_id, ordinal)): Path<(Uuid, usize)>,
     Query(q): Query<api::HlsVideoQuery>,
 ) -> Result<Response<Body>> {
-    let Some((psid, session)) = subtitle_session(&state, &q) else {
-        return Ok(not_found_response());
-    };
-    state
-        .ctx
-        .sessions
-        .ping(&psid);
-    let playlist = {
+    let playlist = if let Some((psid, session)) = subtitle_session(&state, &q) {
+        state
+            .ctx
+            .sessions
+            .ping(&psid);
         let session_read = session
             .read()
             .await;
         crate::playback::engine::generate_subtitle_playlist(&session_read, ordinal)
+    } else if let Some(upstream) = upstream_rendition_session(&state, &q) {
+        let psid = q
+            .play_session_id
+            .as_deref()
+            .unwrap_or_default();
+        if upstream.is_live {
+            // A live rendition playlist mirrors the upstream window: the
+            // receiver follows the same media sequence as the video, and
+            // each VTT segment is sliced on request.
+            match fetch_live_playlist(&upstream).await {
+                Some(playlist) => {
+                    let mut timeline = upstream
+                        .live_timeline
+                        .lock()
+                        .await;
+                    timeline.update(&playlist);
+                    Some(crate::playback::hls_playlist::rendition_playlist(
+                        &playlist, psid,
+                    ))
+                }
+                None => None,
+            }
+        } else {
+            crate::playback::engine::generate_subtitle_playlist_for(
+                upstream.runtime_ticks,
+                upstream
+                    .renditions
+                    .len(),
+                ordinal,
+                psid,
+            )
+        }
+    } else {
+        None
     };
     match playlist {
         Some(body) => Ok(Response::builder()
@@ -2208,7 +2254,7 @@ pub async fn hls_subtitle_segment(
     Query(q): Query<api::HlsVideoQuery>,
 ) -> Result<Response<Body>> {
     let Some((psid, session)) = subtitle_session(&state, &q) else {
-        return Ok(not_found_response());
+        return upstream_hls_subtitle_segment(&state, &q, ordinal, &segment_file).await;
     };
     state
         .ctx
@@ -2326,6 +2372,170 @@ pub async fn hls_subtitle_segment(
         .header("Cache-Control", "no-cache")
         .body(Body::from(body))
         .unwrap())
+}
+
+/// A rendition segment for a DirectPlay HLS session served through remux:
+/// no ffmpeg runs, so the timestamp anchor is the nominal window start plus
+/// the MPEG-TS mux delay (exact for fMP4 upstreams) instead of a probe of
+/// local segments.
+async fn upstream_hls_subtitle_segment(
+    state: &AppState,
+    q: &api::HlsVideoQuery,
+    ordinal: usize,
+    segment_file: &str,
+) -> Result<Response<Body>> {
+    let Some(upstream) = upstream_rendition_session(state, q) else {
+        return Ok(not_found_response());
+    };
+    let Some(rendition) = upstream
+        .renditions
+        .get(ordinal)
+        .cloned()
+    else {
+        return Ok(not_found_response());
+    };
+    let fmp4 = upstream
+        .probe
+        .as_ref()
+        .and_then(|probe| {
+            probe
+                .container
+                .as_ref()
+        })
+        .is_some_and(|container| {
+            matches!(
+                container,
+                api::VideoContainer::Mp4 | api::VideoContainer::M4v
+            )
+        });
+    // Window in milliseconds of the source timeline, and the matching
+    // MPEGTS anchor for the rendition's X-TIMESTAMP-MAP.
+    let (window_start_ms, window_end_ms, offset) = if upstream.is_live {
+        let Some(segment) = parse_live_subtitle_segment_file(segment_file) else {
+            return Ok(not_found_response());
+        };
+        let Some((start, end)) = live_segment_window(&upstream, segment).await else {
+            return Ok(not_found_response());
+        };
+        let start_ticks = (start * 10_000_000.0) as i64;
+        (
+            (start * 1000.0) as i64,
+            (end * 1000.0) as i64,
+            upstream_timestamp_map_offset(start_ticks, fmp4),
+        )
+    } else {
+        let Some(index) = parse_subtitle_segment_file(segment_file) else {
+            return Ok(not_found_response());
+        };
+        let Some((start_ticks, end_ticks)) =
+            crate::playback::engine::subtitle_segment_window(
+                upstream.runtime_ticks,
+                index,
+            )
+        else {
+            return Ok(not_found_response());
+        };
+        (
+            start_ticks / 10_000,
+            end_ticks / 10_000,
+            upstream_timestamp_map_offset(start_ticks, fmp4),
+        )
+    };
+    let cues = match load_rendition_cues(
+        state,
+        &rendition,
+        upstream
+            .probe
+            .as_deref(),
+        &upstream.input_url,
+        upstream.item_id,
+        upstream.media_source_id,
+    )
+    .await
+    {
+        Ok(cues) => cues,
+        Err(error) => {
+            warn!(%error, item_id = %upstream.item_id, stream_index = rendition.stream_index, "subtitle rendition unavailable");
+            return Ok(not_found_response());
+        }
+    };
+    let body = crate::api::subtitles::render_vtt_segment(
+        &cues,
+        window_start_ms,
+        window_end_ms,
+        offset,
+    );
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/vtt; charset=utf-8")
+        .header("Cache-Control", "no-cache")
+        .body(Body::from(body))
+        .unwrap())
+}
+
+/// MPEGTS anchor for an upstream rendition window, in 90 kHz ticks: the
+/// nominal window start plus the MPEG-TS mux delay ffmpeg-written sources
+/// carry (zero for fMP4, whose timestamps start at zero). Without a local
+/// ffmpeg run there is no segment to probe, so this stays approximate for
+/// TS upstreams.
+fn upstream_timestamp_map_offset(window_start_ticks: i64, fmp4: bool) -> i64 {
+    window_start_ticks * 9 / 1000 + if fmp4 { 0 } else { 133_200 }
+}
+
+/// Fetch and parse the first variant playlist of an upstream live master.
+async fn fetch_live_playlist(
+    upstream: &crate::playback::session::UpstreamRenditionSession,
+) -> Option<crate::playback::hls_playlist::MediaPlaylist> {
+    let url = upstream
+        .variant_url
+        .lock()
+        .await
+        .clone()?;
+    let descriptor = crate::stream::StreamDescriptor::Http {
+        url: url.to_string(),
+        request_headers: upstream
+            .request_headers
+            .clone(),
+        response_headers: Default::default(),
+    };
+    let (body, _) = descriptor
+        .fetch_playlist_text()
+        .await
+        .ok()?;
+    crate::playback::hls_playlist::parse_media_playlist(&body)
+}
+
+/// The window of a live upstream segment: from the timeline when the playlist
+/// request already recorded it, else after fetching the variant playlist.
+async fn live_segment_window(
+    upstream: &crate::playback::session::UpstreamRenditionSession,
+    segment: u64,
+) -> Option<(f64, f64)> {
+    if let Some(window) = upstream
+        .live_timeline
+        .lock()
+        .await
+        .window(segment)
+    {
+        return Some(window);
+    }
+    let playlist = fetch_live_playlist(upstream).await?;
+    let mut timeline = upstream
+        .live_timeline
+        .lock()
+        .await;
+    timeline.update(&playlist);
+    timeline.window(segment)
+}
+
+/// `seg_{:08}.vtt` for a live rendition, indexed by the upstream media
+/// sequence (no zero-padding strictness: the index is a running counter).
+fn parse_live_subtitle_segment_file(segment_file: &str) -> Option<u64> {
+    segment_file
+        .strip_prefix("seg_")?
+        .strip_suffix(".vtt")?
+        .parse()
+        .ok()
 }
 
 /// `seg_{:05}.vtt` as generated by `engine::generate_subtitle_playlist`,
