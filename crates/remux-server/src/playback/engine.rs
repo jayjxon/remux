@@ -4411,6 +4411,33 @@ mod tests {
         assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:1"]);
     }
 
+    /// The `-map` specs are type-scoped (`InputTrack`): an HLS master's
+    /// subtitle rendition is an input stream of its own, so an absolute
+    /// probe index can name video instead of the selected audio.
+    #[test]
+    fn hls_audio_map_is_type_scoped_by_input_track() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            audio_track: Some(InputTrack::nth_audio(0)),
+            ..default_hls(PathBuf::from("/tmp/test_vf_audio_ordinal"))
+        });
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
+    }
+
+    /// A subtitle delivered as an HLS rendition is not an input stream to map
+    /// (or burn), even when it is the selected one.
+    #[test]
+    fn a_selected_hls_subtitle_never_becomes_a_map() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            audio_track: Some(InputTrack::nth_audio(0)),
+            subtitle_track: Some(InputTrack::nth_subtitle(0)),
+            burn_subtitle: false,
+            ..default_hls(PathBuf::from("/tmp/test_hls_subtitle_map"))
+        });
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
+    }
+
     #[test]
     fn hls_audio_bitrate_and_channels() {
         let dir = PathBuf::from("/tmp/test_audio");
