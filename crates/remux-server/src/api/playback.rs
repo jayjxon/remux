@@ -2033,10 +2033,8 @@ async fn serve_completed_download(
 /// per process, at the first download — before that download's spool
 /// starts, so it can never delete a temp file this process is
 /// writing. Completed downloads (`<key>.<ext>`, no `.part-` in the
-/// name) are kept indefinitely; bounding their growth needs an
-/// eviction policy, which is a follow-up rather than something to
-/// invent here, but it means the downloads directory grows with
-/// every distinct download.
+/// name) are handled by [`evict_completed_download_spools`], which
+/// ages them out instead of keeping them forever.
 fn sweep_download_spools(dir: &std::path::Path) {
     static SWEPT: std::sync::Once = std::sync::Once::new();
     SWEPT.call_once(|| {
@@ -2053,6 +2051,144 @@ fn sweep_download_spools(dir: &std::path::Path) {
             }
         }
     });
+}
+
+/// Evict completed spool files older than `retention`, skipping every
+/// key in `protected` (spools in flight, and the download being served
+/// right now). Only regular files directly inside `dir` are removed:
+/// entry types are read without following symlinks, so a link cannot
+/// make this delete anything outside the downloads dir. Any file
+/// system error is logged and the entry left alone. A zero retention
+/// disables eviction, and a missing directory is simply nothing to do.
+fn evict_completed_download_spools(
+    dir: &std::path::Path,
+    retention: std::time::Duration,
+    protected: &std::collections::HashSet<String>,
+    now: std::time::SystemTime,
+) {
+    if retention.is_zero() {
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    dir = %dir.display(),
+                    %error,
+                    "cannot scan download spool for eviction"
+                );
+            }
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn!(
+                    dir = %dir.display(),
+                    %error,
+                    "cannot read download spool entry"
+                );
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Temp files belong to the `.part-` sweep; an in-flight job may
+        // still be writing one.
+        if name.contains(".part-") {
+            continue;
+        }
+        // `<key>.<ext>`: the registry key is everything before the
+        // first dot (keys are hex hashes).
+        let key = name
+            .split('.')
+            .next()
+            .unwrap_or_default();
+        if protected.contains(key) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            // Directories, symlinks (not followed), sockets, ...
+            Ok(_) => continue,
+            Err(error) => {
+                warn!(
+                    path = %entry.path().display(),
+                    %error,
+                    "cannot stat download spool entry"
+                );
+                continue;
+            }
+        }
+        let modified = match entry
+            .metadata()
+            .and_then(|m| m.modified())
+        {
+            Ok(modified) => modified,
+            Err(error) => {
+                warn!(
+                    path = %entry.path().display(),
+                    %error,
+                    "cannot read download spool mtime"
+                );
+                continue;
+            }
+        };
+        let age = match now.duration_since(modified) {
+            Ok(age) => age,
+            // mtime in the future (clock skew): keep it.
+            Err(_) => continue,
+        };
+        if age <= retention {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => debug!(
+                path = %entry.path().display(),
+                age_hours = age.as_secs() / 3600,
+                "evicted stale download spool"
+            ),
+            Err(error) => warn!(
+                path = %entry.path().display(),
+                %error,
+                "cannot evict stale download spool"
+            ),
+        }
+    }
+}
+
+/// [`evict_completed_download_spools`] against the live spool
+/// registry, protecting `serving_key` (the spool this request is about
+/// to serve or start) in addition to every in-flight job.
+fn evict_stale_download_spools(
+    dir: &std::path::Path,
+    retention: std::time::Duration,
+    serving_key: &str,
+) {
+    let mut protected: std::collections::HashSet<String> = download_spools()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    protected.insert(serving_key.to_string());
+    evict_completed_download_spools(
+        dir,
+        retention,
+        &protected,
+        std::time::SystemTime::now(),
+    );
+}
+
+/// How long completed spool files are kept: `spool_retention_days`
+/// days, saturating rather than overflowing on absurd values.
+fn spool_retention(config: &crate::Config) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        u64::from(config.spool_retention_days).saturating_mul(24 * 60 * 60),
+    )
 }
 
 /// Directory holding spooled download files: a `downloads` subdir of
@@ -2093,6 +2229,20 @@ async fn serve_spooled_download(
     // from the same file exactly when they would transcode to the
     // same output.
     let key = crate::playback::engine::progressive_output_key(&params);
+    // Opportunistic, on every serve/start rather than once per
+    // process: a long-running server must not accumulate completed
+    // spools for weeks between restarts. The current key is protected
+    // so the file this request is about to serve is never the one
+    // evicted.
+    evict_stale_download_spools(
+        &dir,
+        spool_retention(
+            &state
+                .ctx
+                .config,
+        ),
+        &key,
+    );
     let final_path = dir.join(format!("{key}.{ext}"));
     if std::fs::metadata(&final_path)
         .map(|m| m.len())
@@ -4408,6 +4558,200 @@ mod tests {
                 .unwrap()[..],
             b"final-bytes"
         );
+    }
+
+    fn set_mtime(path: &std::path::Path, mtime: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    fn spool_test_retention() -> std::time::Duration {
+        std::time::Duration::from_secs(3 * 24 * 60 * 60)
+    }
+
+    #[test]
+    fn spool_eviction_removes_old_completed_files_and_keeps_fresh_ones() {
+        use super::evict_completed_download_spools;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let retention = spool_test_retention();
+        let old = dir
+            .path()
+            .join("old.mkv");
+        let fresh = dir
+            .path()
+            .join("fresh.mkv");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&fresh, b"fresh").unwrap();
+        // Clear of the boundary on both sides, so the test states the
+        // policy rather than the clock.
+        set_mtime(&old, now - retention - std::time::Duration::from_secs(3600));
+        set_mtime(
+            &fresh,
+            now - retention + std::time::Duration::from_secs(3600),
+        );
+
+        evict_completed_download_spools(
+            dir.path(),
+            retention,
+            &std::collections::HashSet::new(),
+            now,
+        );
+
+        assert!(!old.exists(), "stale completed spool must be evicted");
+        assert!(fresh.exists(), "fresh spool must be kept");
+    }
+
+    #[test]
+    fn spool_eviction_retention_boundary() {
+        use super::evict_completed_download_spools;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let retention = spool_test_retention();
+        let just_under = dir
+            .path()
+            .join("under.mkv");
+        let just_over = dir
+            .path()
+            .join("over.mkv");
+        std::fs::write(&just_under, b"under").unwrap();
+        std::fs::write(&just_over, b"over").unwrap();
+        set_mtime(
+            &just_under,
+            now - retention + std::time::Duration::from_secs(1),
+        );
+        set_mtime(
+            &just_over,
+            now - retention - std::time::Duration::from_secs(1),
+        );
+
+        evict_completed_download_spools(
+            dir.path(),
+            retention,
+            &std::collections::HashSet::new(),
+            now,
+        );
+
+        assert!(
+            just_under.exists(),
+            "a file just inside the retention window must be kept"
+        );
+        assert!(
+            !just_over.exists(),
+            "a file just past the retention window must be evicted"
+        );
+    }
+
+    #[test]
+    fn spool_eviction_leaves_part_files_to_the_sweep() {
+        use super::evict_completed_download_spools;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let retention = spool_test_retention();
+        let part = dir
+            .path()
+            .join("key.mkv.part-abc");
+        std::fs::write(&part, b"partial").unwrap();
+        set_mtime(
+            &part,
+            now - retention - std::time::Duration::from_secs(3600),
+        );
+
+        evict_completed_download_spools(
+            dir.path(),
+            retention,
+            &std::collections::HashSet::new(),
+            now,
+        );
+
+        assert!(
+            part.exists(),
+            "temp files belong to the once-per-process sweep"
+        );
+    }
+
+    #[test]
+    fn spool_eviction_skips_keys_in_flight() {
+        use super::evict_completed_download_spools;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let retention = spool_test_retention();
+        let active = dir
+            .path()
+            .join("active-key.mkv");
+        let stale = dir
+            .path()
+            .join("stale-key.mkv");
+        std::fs::write(&active, b"active").unwrap();
+        std::fs::write(&stale, b"stale").unwrap();
+        let aged = now - retention - std::time::Duration::from_secs(3600);
+        set_mtime(&active, aged);
+        set_mtime(&stale, aged);
+        let protected = std::collections::HashSet::from(["active-key".to_string()]);
+
+        evict_completed_download_spools(dir.path(), retention, &protected, now);
+
+        assert!(
+            active.exists(),
+            "a spool still registered as in flight must never be deleted"
+        );
+        assert!(!stale.exists(), "unregistered stale spool is evicted");
+    }
+
+    #[test]
+    fn spool_eviction_tolerates_missing_and_empty_directories() {
+        use super::evict_completed_download_spools;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let retention = spool_test_retention();
+
+        evict_completed_download_spools(
+            dir.path(),
+            retention,
+            &std::collections::HashSet::new(),
+            now,
+        );
+        evict_completed_download_spools(
+            &dir.path()
+                .join("missing"),
+            retention,
+            &std::collections::HashSet::new(),
+            now,
+        );
+    }
+
+    #[test]
+    fn spool_eviction_keeps_everything_when_retention_is_zero() {
+        use super::evict_completed_download_spools;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let old = dir
+            .path()
+            .join("old.mkv");
+        std::fs::write(&old, b"old").unwrap();
+        set_mtime(
+            &old,
+            now - std::time::Duration::from_secs(365 * 24 * 60 * 60),
+        );
+
+        evict_completed_download_spools(
+            dir.path(),
+            std::time::Duration::ZERO,
+            &std::collections::HashSet::new(),
+            now,
+        );
+
+        assert!(old.exists(), "zero retention disables eviction");
     }
 
     #[tokio::test]

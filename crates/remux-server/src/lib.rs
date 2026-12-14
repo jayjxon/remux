@@ -704,6 +704,12 @@ pub struct Config {
     /// Age-based log retention in days; zero disables age-based cleanup.
     #[serde(default = "default_log_file_retention_days")]
     pub log_file_retention_days: u32,
+    /// Days completed HLS download spool files are kept
+    /// (`SPOOL_RETENTION_DAYS`, default 3). Eviction runs whenever a
+    /// download is served or started, and never removes a spool still
+    /// in flight. Zero disables age-based eviction.
+    #[serde(default = "default_spool_retention_days")]
+    pub spool_retention_days: u32,
     /// OTLP gRPC endpoint (e.g. `http://jaeger-collector:4317`) to export
     /// tracing spans and metrics to. `None` (the default) disables OTLP
     /// export entirely — normal log output is unaffected either way.
@@ -794,6 +800,10 @@ fn default_log_file_max_files() -> usize {
 
 fn default_log_file_retention_days() -> u32 {
     5
+}
+
+fn default_spool_retention_days() -> u32 {
+    3
 }
 
 fn default_tmdb_base_url() -> String {
@@ -934,6 +944,7 @@ impl Default for Config {
             log_dir: None,
             log_file_max_files: default_log_file_max_files(),
             log_file_retention_days: default_log_file_retention_days(),
+            spool_retention_days: default_spool_retention_days(),
             otlp_endpoint: None,
             otlp_traces: default_otlp_traces(),
             otlp_protocol: OtlpProtocol::default(),
@@ -1402,6 +1413,33 @@ mod otlp_tests {
         assert_eq!(cfg.otlp_protocol, OtlpProtocol::Http);
         let cfg: super::Config = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(cfg.otlp_protocol, OtlpProtocol::Grpc);
+    }
+}
+
+#[cfg(test)]
+mod spool_retention_config_tests {
+    use super::{Config, default_spool_retention_days, load_config};
+
+    #[test]
+    fn spool_retention_defaults_to_three_days() {
+        assert_eq!(default_spool_retention_days(), 3);
+        assert_eq!(Config::default().spool_retention_days, 3);
+    }
+
+    #[test]
+    fn spool_retention_parses_from_environment() {
+        let env = config::Environment::default().source(Some({
+            let mut env = config::Map::new();
+            env.insert("SPOOL_RETENTION_DAYS".into(), "7".into());
+            env
+        }));
+
+        assert_eq!(
+            load_config(env)
+                .unwrap()
+                .spool_retention_days,
+            7
+        );
     }
 }
 
