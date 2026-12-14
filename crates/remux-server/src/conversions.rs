@@ -450,10 +450,16 @@ impl From<db::Media> for api::MediaSourceInfo {
             .probe_data
             .as_ref()
             .and_then(|p| p.bitrate);
-        let probe_size = source
+        let size = source
             .probe_data
             .as_ref()
-            .and_then(|p| p.size);
+            .and_then(|p| p.size)
+            .or_else(|| {
+                source
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.size)
+            });
         let media_attachments = source
             .probe_data
             .as_ref()
@@ -553,7 +559,7 @@ impl From<db::Media> for api::MediaSourceInfo {
             required_http_headers: Some(HashMap::new()),
             run_time_ticks,
             bitrate: probe_bitrate,
-            size: probe_size,
+            size,
             media_streams,
             media_attachments,
             // `default_audio_stream_index` / `default_subtitle_stream_index` are
