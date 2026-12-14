@@ -697,6 +697,13 @@ pub struct TranscodeParams {
     pub audio_track: Option<InputTrack>,
     /// The subtitle to burn in, from the probe.
     pub subtitle_track: Option<InputTrack>,
+    pub audio_stream_index: Option<i32>,
+    /// The audio track's ordinal among the input's audio streams. `-map`
+    /// specs are resolved by ffmpeg against the streams it actually opens,
+    /// where an HLS master's subtitle rendition is a stream of its own and
+    /// shifts absolute indexes; the type-scoped `0:a:{ordinal}` does not.
+    pub audio_stream_ordinal: Option<u32>,
+    pub subtitle_stream_index: Option<i32>,
     pub burn_subtitle: bool,
     /// Native dimensions of the subtitle bitmap (PGS canvas size), used to
     /// scale the subtitle to match the output video resolution.
@@ -763,6 +770,9 @@ impl Default for TranscodeParams {
             audio_channels: None,
             audio_track: None,
             subtitle_track: None,
+            audio_stream_index: None,
+            audio_stream_ordinal: None,
+            subtitle_stream_index: None,
             burn_subtitle: false,
             subtitle_width: None,
             subtitle_height: None,
@@ -1056,6 +1066,17 @@ fn add_hls_extension_compat_args(
     }
 }
 
+/// The `-map` spec of the selected audio track: type-scoped when its ordinal
+/// among the audio streams is known, else the absolute probe index as before.
+/// See `TranscodeParams::audio_stream_ordinal`.
+fn audio_map_specifier(params: &TranscodeParams) -> Option<String> {
+    let index = params.audio_stream_index?;
+    Some(match params.audio_stream_ordinal {
+        Some(ordinal) => format!("0:a:{ordinal}"),
+        None => format!("0:{index}"),
+    })
+}
+
 /// Build the ffmpeg CLI args for an HLS transcode.
 pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let accel = params
@@ -1305,6 +1326,8 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
             args.extend(["-map".into(), "[v]".into()]);
             if let Some(audio) = params.audio_track {
                 args.extend(["-map".into(), audio.to_string()]);
+            } else if let Some(audio) = audio_map_specifier(params) {
+                args.extend(["-map".into(), audio]);
             } else {
                 args.extend(["-map".into(), "0:a?".into()]);
             }
@@ -1385,6 +1408,8 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
                 "-map".into(),
                 audio.to_string(),
             ]);
+        } else if let Some(audio) = audio_map_specifier(params) {
+            args.extend(["-map".into(), "0:v:0?".into(), "-map".into(), audio]);
         } else {
             // ffmpeg picks the streams itself; keep it from picking a
             // subtitle the output can't carry, as Jellyfin does without
@@ -2943,7 +2968,41 @@ fn hevc_hls_codec_string(
     format!("{}.{}.L{}.B0", tag, profile_part, level_val)
 }
 
-/// Generate a master HLS playlist that references the variant playlist.
+/// The picture size the variant really has, for the master playlist's
+/// RESOLUTION: the source's when the video is copied or no size limit
+/// applies, else the source scaled down to fit the session's
+/// `max_width`/`max_height` as the scale filters do (shape kept, never
+/// enlarged, even numbers). A player that checks RESOLUTION against what it
+/// can decode (Tizen's AVPlay) refuses a 1080p transcode of a 4K source
+/// advertised as 3840x2160 before it fetches a segment.
+fn output_resolution(session: &TranscodeSession) -> Option<(i64, i64)> {
+    let (w, h) = (session.source_video_width?, session.source_video_height?);
+    if session
+        .video_codec
+        .is_copy()
+        || w <= 0
+        || h <= 0
+    {
+        return Some((w, h));
+    }
+    let scale = [
+        session
+            .max_width
+            .map(|m| f64::from(m) / w as f64),
+        session
+            .max_height
+            .map(|m| f64::from(m) / h as f64),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(1.0_f64, f64::min);
+    if scale >= 1.0 {
+        return Some((w, h));
+    }
+    let even = |v: i64| ((((v as f64) * scale) / 2.0).round() as i64 * 2).max(2);
+    Some((even(w), even(h)))
+}
+
 /// Segment duration of HLS subtitle rendition playlists, in
 /// seconds. Jellyfin hardcodes 30s for its subtitle renditions,
 /// independent of the video segment length: players sync cues by
@@ -2973,6 +3032,8 @@ pub fn subtitle_media_lines(
     play_session_id: &str,
 ) -> String {
     let mut out = String::new();
+    let play_session_id =
+        crate::playback::hls_master::encode_uri_component(play_session_id);
     // NAMEs must be unique within the group (HLS spec); two tracks
     // can share a display title after sanitisation.
     let mut seen_names: std::collections::HashSet<String> =
@@ -3003,9 +3064,12 @@ pub fn subtitle_media_lines(
             name = format!("{name} ({suffix})");
         }
         out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",DEFAULT={},FORCED={},AUTOSELECT=YES,URI=\"subs/{ordinal}/subtitles.m3u8?PlaySessionId={}\"{language}\n",
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",DEFAULT={},FORCED={},AUTOSELECT={},URI=\"subs/{ordinal}/subtitles.m3u8?PlaySessionId={}\"{language}\n",
             if default { "YES" } else { "NO" },
             if rendition.is_forced { "YES" } else { "NO" },
+            // Only the default rendition may be auto-enabled: a non-default
+            // track in another language must not switch itself on.
+            if default { "YES" } else { "NO" },
             play_session_id,
         ));
     }
@@ -3073,6 +3137,10 @@ pub fn generate_subtitle_playlist_for(
     if ordinal >= rendition_count {
         return None;
     }
+    // The session id lands in a URI query, so it must be percent-encoded: a
+    // raw `&`, `"` or newline would corrupt the playlist.
+    let play_session_id =
+        crate::playback::hls_master::encode_uri_component(play_session_id);
     let segment_ticks = SUBTITLE_SEGMENT_LENGTH_SECS * 10_000_000;
     if runtime_ticks <= 0 || segment_ticks <= 0 {
         return None;
@@ -3094,41 +3162,7 @@ pub fn generate_subtitle_playlist_for(
     Some(buf)
 }
 
-/// The picture size the variant really has, for the master playlist's
-/// RESOLUTION: the source's when the video is copied or no size limit
-/// applies, else the source scaled down to fit the session's
-/// `max_width`/`max_height` as the scale filters do (shape kept, never
-/// enlarged, even numbers). A player that checks RESOLUTION against what it
-/// can decode (Tizen's AVPlay) refuses a 1080p transcode of a 4K source
-/// advertised as 3840x2160 before it fetches a segment.
-fn output_resolution(session: &TranscodeSession) -> Option<(i64, i64)> {
-    let (w, h) = (session.source_video_width?, session.source_video_height?);
-    if session
-        .video_codec
-        .is_copy()
-        || w <= 0
-        || h <= 0
-    {
-        return Some((w, h));
-    }
-    let scale = [
-        session
-            .max_width
-            .map(|m| f64::from(m) / w as f64),
-        session
-            .max_height
-            .map(|m| f64::from(m) / h as f64),
-    ]
-    .into_iter()
-    .flatten()
-    .fold(1.0_f64, f64::min);
-    if scale >= 1.0 {
-        return Some((w, h));
-    }
-    let even = |v: i64| ((((v as f64) * scale) / 2.0).round() as i64 * 2).max(2);
-    Some((even(w), even(h)))
-}
-
+/// Generate a master HLS playlist that references the variant playlist.
 pub fn generate_master_playlist(session: &TranscodeSession) -> String {
     use remux_sdks::remux::VideoRangeType;
 
@@ -4203,6 +4237,7 @@ mod tests {
             source_audio_index: None,
             audio_track: None,
             subtitle_track: None,
+            source_audio_ordinal: None,
             segment_container: None,
             input_is_hls: false,
             subtitle_stream_index: None,
@@ -4424,13 +4459,47 @@ mod tests {
             ),
             "playlist: {playlist}"
         );
+        // A non-default rendition must not be auto-enabled.
         assert!(
-            playlist.contains("DEFAULT=NO,FORCED=YES,AUTOSELECT=YES,URI=\"subs/1/subtitles.m3u8?PlaySessionId=play-session\",LANGUAGE=\"spa\""),
+            playlist.contains("DEFAULT=NO,FORCED=YES,AUTOSELECT=NO,URI=\"subs/1/subtitles.m3u8?PlaySessionId=play-session\",LANGUAGE=\"spa\""),
             "playlist: {playlist}"
         );
         assert!(
             playlist
                 .contains(",SUBTITLES=\"subs\"\nmain.m3u8?PlaySessionId=play-session"),
+            "playlist: {playlist}"
+        );
+    }
+
+    #[test]
+    fn play_session_id_is_percent_encoded_in_subtitle_uris() {
+        let mut session = hevc_session("copy", None);
+        session.id = "ps&id\"x".into();
+        session.runtime_ticks = 10i64
+            .to_ticks(TickUnit::Seconds)
+            .unwrap();
+        session.subtitle_renditions =
+            vec![Arc::new(crate::playback::session::SubtitleRendition {
+                stream_index: 2,
+                language: Some("eng".into()),
+                title: "English".into(),
+                is_forced: false,
+                source: crate::playback::session::SubtitleRenditionSource::Embedded {
+                    stream_index: 2,
+                },
+                cues: tokio::sync::OnceCell::new(),
+                cues_failed_at: tokio::sync::Mutex::new(None),
+                cues_load_lock: tokio::sync::Mutex::new(()),
+            })];
+        session.subtitle_rendition_default = Some(2);
+        let master = generate_master_playlist(&session);
+        assert!(
+            master.contains("subtitles.m3u8?PlaySessionId=ps%26id%22x"),
+            "master: {master}"
+        );
+        let playlist = generate_subtitle_playlist(&session, 0).unwrap();
+        assert!(
+            playlist.contains("seg_00000.vtt?PlaySessionId=ps%26id%22x"),
             "playlist: {playlist}"
         );
     }
@@ -4582,6 +4651,7 @@ mod tests {
             source_audio_index: None,
             audio_track: None,
             subtitle_track: None,
+            source_audio_ordinal: None,
             segment_container: None,
             input_is_hls: false,
             subtitle_stream_index: None,
@@ -4683,6 +4753,20 @@ mod tests {
         let args = build_hls_args(&TranscodeParams {
             video_codec: "libx264".into(),
             audio_track: Some(InputTrack::nth_audio(0)),
+            ..default_hls(PathBuf::from("/tmp/test_vf_audio_track"))
+        });
+        assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
+    }
+
+    /// An HLS master's subtitle rendition is an input stream of its own, so
+    /// the probe's absolute audio index can name video. The type-scoped spec
+    /// from the audio ordinal cannot.
+    #[test]
+    fn hls_audio_map_is_type_scoped_when_the_ordinal_is_known() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            audio_stream_index: Some(1),
+            audio_stream_ordinal: Some(0),
             ..default_hls(PathBuf::from("/tmp/test_vf_audio_ordinal"))
         });
         assert_eq!(mapped_streams(&args), ["0:v:0?", "0:a:0"]);
@@ -4694,8 +4778,9 @@ mod tests {
     fn a_selected_hls_subtitle_never_becomes_a_map() {
         let args = build_hls_args(&TranscodeParams {
             video_codec: "libx264".into(),
-            audio_track: Some(InputTrack::nth_audio(0)),
-            subtitle_track: Some(InputTrack::nth_subtitle(0)),
+            audio_stream_index: Some(1),
+            audio_stream_ordinal: Some(0),
+            subtitle_stream_index: Some(2),
             burn_subtitle: false,
             ..default_hls(PathBuf::from("/tmp/test_hls_subtitle_map"))
         });

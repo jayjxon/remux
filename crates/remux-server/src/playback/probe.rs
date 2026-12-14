@@ -1442,6 +1442,9 @@ fn reuses_cached_probe(
 pub(crate) enum ProbeOutcome {
     Cached,
     Probed,
+    /// Explicitly selected uncached stream served a short "downloading" clip.
+    /// Must not be persisted to SQLite `probe_data` or submitted to RemuxDB.
+    Placeholder,
 }
 
 /// The subtitle renditions of an HLS master playlist: `Some` with the list a
@@ -1493,10 +1496,7 @@ fn apply_hls_renditions(
     info: &mut api::MediaSourceInfo,
     renditions: &[crate::playback::hls_master::SubtitleRendition],
 ) -> bool {
-    let had = info
-        .media_streams
-        .iter()
-        .any(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls));
+    let previous = hls_rendition_identities(info);
     info.media_streams
         .retain(|s| s.delivery_method != Some(api::SubtitleDeliveryMethod::Hls));
     let mut index = info
@@ -1512,7 +1512,30 @@ fn apply_hls_renditions(
             ));
         index += 1;
     }
-    had || !renditions.is_empty()
+    previous != hls_rendition_identities(info)
+}
+
+/// What identifies an HLS subtitle rendition stream for change detection: a
+/// master read that returns the same renditions must not cause a database
+/// write, so compare the fields a rendition is built from rather than the
+/// whole stream (which carries per-response derived values).
+fn hls_rendition_identities(
+    info: &api::MediaSourceInfo,
+) -> Vec<(i64, Option<String>, Option<String>, bool)> {
+    info.media_streams
+        .iter()
+        .filter(|s| s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls))
+        .map(|s| {
+            (
+                s.index,
+                s.title
+                    .clone(),
+                s.language
+                    .clone(),
+                s.is_forced,
+            )
+        })
+        .collect()
 }
 
 /// Keep the rendition streams a previous probe stored when the master cannot
@@ -1559,6 +1582,7 @@ pub(crate) async fn probe_stream(
     max_retries: usize,
     probe_pool: &[db::Media],
     restrict_resolution: bool,
+    allow_downloading_clip: bool,
     port: u16,
     db: &sqlx::SqlitePool,
     store: &remux_utils::Store,
@@ -1611,21 +1635,33 @@ pub(crate) async fn probe_stream(
                 // provider info, which must not be written back.
                 if let Some(renditions) =
                     hls_subtitle_renditions(&info, stream, store).await
+                    && let Some(mut persisted) = stream
+                        .probe_data
+                        .clone()
+                    && apply_hls_renditions(&mut persisted, &renditions)
                 {
-                    let changed = apply_hls_renditions(&mut info, &renditions);
-                    if changed {
-                        if let Some(mut persisted) = stream
-                            .probe_data
-                            .clone()
-                        {
-                            apply_hls_renditions(&mut persisted, &renditions);
-                            if let Err(e) =
-                                db::Media::save_probe_data(db, &stream.id, &persisted)
-                                    .await
-                            {
-                                warn!(id = %stream.id, error = %e, "failed to save HLS subtitle renditions");
-                            }
-                        }
+                    // The response copy gets the same rendition streams, but
+                    // it carries the public provider info, which must not be
+                    // written back: persist the probe copy, mirror its
+                    // renditions into the response.
+                    let hls_streams: Vec<api::MediaStream> = persisted
+                        .media_streams
+                        .iter()
+                        .filter(|s| {
+                            s.delivery_method == Some(api::SubtitleDeliveryMethod::Hls)
+                        })
+                        .cloned()
+                        .collect();
+                    info.media_streams
+                        .retain(|s| {
+                            s.delivery_method != Some(api::SubtitleDeliveryMethod::Hls)
+                        });
+                    info.media_streams
+                        .extend(hls_streams);
+                    if let Err(e) =
+                        db::Media::save_probe_data(db, &stream.id, &persisted).await
+                    {
+                        warn!(id = %stream.id, error = %e, "failed to save HLS subtitle renditions");
                     }
                 }
                 return Ok((info, stream.clone(), ProbeOutcome::Cached));
@@ -1635,7 +1671,7 @@ pub(crate) async fn probe_stream(
             debug!(id = %stream.id, "probe cache stale, filename-guess only or of another file, re-probing");
         }
     }
-    let result = probe_with_fallback(
+    let result = probe_with_fallback_options(
         stream.clone(),
         url_opt,
         timeout_secs,
@@ -1643,6 +1679,7 @@ pub(crate) async fn probe_stream(
         max_retries,
         probe_pool,
         restrict_resolution,
+        allow_downloading_clip,
         port,
         db,
         move |url, headers| {
@@ -1655,7 +1692,8 @@ pub(crate) async fn probe_stream(
     )
     .await;
 
-    if let Ok((probed, effective)) = &result
+    if let Ok((probed, effective, is_placeholder)) = &result
+        && !is_placeholder
         && effective
             .stream_info
             .as_ref()
@@ -1670,7 +1708,8 @@ pub(crate) async fn probe_stream(
         store.save(mismatched_probe_key(effective), (), MISMATCHED_PROBE_TTL);
     }
     match result {
-        Ok((mut info, effective)) => {
+        Ok((info, effective, true)) => Ok((info, effective, ProbeOutcome::Placeholder)),
+        Ok((mut info, effective, false)) => {
             let changed = match hls_subtitle_renditions(&info, &effective, store).await
             {
                 // A successful read is the truth, even when it is empty: the
@@ -1729,6 +1768,14 @@ fn select_candidates(
         .iter()
         .filter(|c| {
             if c.id == primary.id {
+                return false;
+            }
+            // Never trigger downloads on confirmed uncached debrid siblings during automatic fallback
+            // (unknown cache state `None` remains eligible so non-reporting addons still failover).
+            if c.stream_info
+                .as_ref()
+                .is_some_and(|si| si.service_cached == Some(false))
+            {
                 return false;
             }
             let c_p2p = c
@@ -1809,6 +1856,7 @@ fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
             .is_some()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn probe_with_fallback<F>(
     primary: db::Media,
     primary_url: Option<String>,
@@ -1821,6 +1869,46 @@ async fn probe_with_fallback<F>(
     db: &sqlx::SqlitePool,
     probe_fn: F,
 ) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media)>
+where
+    F: Fn(
+            String,
+            Option<String>,
+        )
+            -> anyhow::Result<(api::MediaSourceInfo, remux_sdks::remux::MediaSegments)>
+        + Clone
+        + Send
+        + 'static,
+{
+    let (info, stream, _) = probe_with_fallback_options(
+        primary,
+        primary_url,
+        timeout_secs,
+        auto_next_stream,
+        max_retries,
+        probe_pool,
+        restrict_resolution,
+        false,
+        port,
+        db,
+        probe_fn,
+    )
+    .await?;
+    Ok((info, stream))
+}
+
+async fn probe_with_fallback_options<F>(
+    primary: db::Media,
+    primary_url: Option<String>,
+    timeout_secs: u64,
+    auto_next_stream: bool,
+    max_retries: usize,
+    probe_pool: &[db::Media],
+    restrict_resolution: bool,
+    allow_downloading_clip: bool,
+    port: u16,
+    db: &sqlx::SqlitePool,
+    probe_fn: F,
+) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media, bool)>
 where
     F: Fn(
             String,
@@ -1898,6 +1986,7 @@ where
                 // placeholder videos, not real content. Skip for audio-only
                 // streams since short songs are legitimate, and for trailers,
                 // which are short by nature.
+                let mut is_placeholder = false;
                 if stream.kind != db::MediaKind::Trailer
                     && probed
                         .video_stream()
@@ -1917,15 +2006,40 @@ where
                             .unwrap_or(0),
                     };
                     if probed_ticks < threshold_ticks {
-                        warn!(
-                            id = %stream.id,
-                            url = %redact_url(&url),
-                            probed_ticks,
-                            threshold_ticks,
-                            known_runtime_secs = ?stream.runtime,
-                            "stream is suspiciously short, treating as probe failure"
-                        );
-                        continue;
+                        let is_downloading_clip = !is_retry
+                            && allow_downloading_clip
+                            && has_playable_stream(&probed)
+                            && match stream
+                                .stream_info
+                                .as_ref()
+                                .map(|si| &si.descriptor)
+                            {
+                                Some(descriptor) => {
+                                    descriptor
+                                        .resolves_to_downloading_clip()
+                                        .await
+                                }
+                                None => false,
+                            };
+                        if is_downloading_clip {
+                            info!(
+                                id = %stream.id,
+                                url = %redact_url(&url),
+                                probed_ticks,
+                                "specifically requested stream resolved to downloading.mp4; playing without persisting probe data"
+                            );
+                            is_placeholder = true;
+                        } else {
+                            warn!(
+                                id = %stream.id,
+                                url = %redact_url(&url),
+                                probed_ticks,
+                                threshold_ticks,
+                                known_runtime_secs = ?stream.runtime,
+                                "stream is suspiciously short, treating as probe failure"
+                            );
+                            continue;
+                        }
                     }
                 }
 
@@ -1947,10 +2061,12 @@ where
                 if !segments.is_empty() {
                     probed.segments = Some(segments);
                 }
-                if let Err(e) =
-                    db::Media::save_probe_data(&db2, &stream2.id, &probed).await
-                {
-                    warn!(id = %stream2.id, error = %e, "failed to save probe data");
+                if !is_placeholder {
+                    if let Err(e) =
+                        db::Media::save_probe_data(&db2, &stream2.id, &probed).await
+                    {
+                        warn!(id = %stream2.id, error = %e, "failed to save probe data");
+                    }
                 }
                 if is_retry {
                     info!(
@@ -1959,7 +2075,7 @@ where
                         "probe succeeded on fallback stream"
                     );
                 }
-                return Ok((probed, stream));
+                return Ok((probed, stream, is_placeholder));
             }
             Ok(Ok(Err(e))) => {
                 warn!(url = %redact_url(&url), error = %e, "probe failed");
@@ -2978,6 +3094,195 @@ mod probe_tests {
         assert_eq!(effective.id, trailer_id);
     }
 
+    #[test]
+    fn select_candidates_skips_uncached_debrid_streams() {
+        let primary = http_media("http://a.example.com");
+        let mut uncached = http_media("http://uncached.example.com");
+        if let Some(si) = uncached
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("realdebrid".to_string());
+            si.service_cached = Some(false);
+        }
+        let mut cached = http_media("http://cached.example.com");
+        if let Some(si) = cached
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("realdebrid".to_string());
+            si.service_cached = Some(true);
+        }
+        let mut unknown = http_media("http://unknown.example.com");
+        if let Some(si) = unknown
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("torbox".to_string());
+            si.service_cached = None;
+        }
+        let all = vec![primary.clone(), uncached, cached.clone(), unknown.clone()];
+        let result = select_candidates(&primary, &all, true, 5, false, 3000);
+        assert_eq!(
+            result
+                .iter()
+                .map(|(m, _)| m.id)
+                .collect::<Vec<_>>(),
+            vec![cached.id, unknown.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn downloading_clip_placeholder_succeeds_even_when_marked_cached() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/evicted");
+            then.status(307)
+                .header("Location", "/static/downloading.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/downloading.mp4");
+            then.status(200)
+                .body("caching clip");
+        });
+
+        let db = test_db().await;
+        let url = server.url("/playback/evicted");
+        let mut primary = http_media(&url);
+        primary.kind = db::MediaKind::Stream;
+        primary.runtime = Some(7200);
+        if let Some(si) = primary
+            .stream_info
+            .as_mut()
+        {
+            si.service_id = Some("realdebrid".to_string());
+            si.service_cached = Some(true);
+        }
+        primary
+            .save(&db)
+            .await
+            .unwrap();
+
+        let short_clip = api::MediaSourceInfo {
+            run_time_ticks: Some(15_i64 * 10_000_000),
+            media_streams: vec![api::MediaStream {
+                type_: api::MediaStreamType::Video,
+                codec: Some("h264".to_string()),
+                index: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let all = vec![primary.clone()];
+        let (probed, effective, is_placeholder) = probe_with_fallback_options(
+            primary.clone(),
+            Some(url.clone()),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            true,
+            3000,
+            &db,
+            queued_probe(vec![Ok((short_clip.clone(), Default::default()))]),
+        )
+        .await
+        .unwrap();
+
+        assert!(is_placeholder);
+        assert_eq!(effective.id, primary.id);
+        assert_eq!(probed.run_time_ticks, Some(15_i64 * 10_000_000));
+        let stored = db::Media::get_by_id(&db, &primary.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored
+                .probe_data
+                .is_none(),
+            "short caching clip must not be persisted into probe_data"
+        );
+
+        let rejected = probe_with_fallback_options(
+            primary.clone(),
+            Some(url),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            false,
+            3000,
+            &db,
+            queued_probe(vec![Ok((short_clip, Default::default()))]),
+        )
+        .await;
+        assert!(
+            rejected.is_err(),
+            "auto-play (allow_downloading_clip = false) must still reject downloading.mp4"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_downloading_short_clip_is_rejected_even_when_specifically_requested() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/error");
+            then.status(307)
+                .header("Location", "/static/500.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/500.mp4");
+            then.status(200)
+                .body("error clip");
+        });
+
+        let db = test_db().await;
+        let url = server.url("/playback/error");
+        let mut primary = http_media(&url);
+        primary.kind = db::MediaKind::Stream;
+        primary.runtime = Some(7200);
+        primary
+            .save(&db)
+            .await
+            .unwrap();
+
+        let short_clip = api::MediaSourceInfo {
+            run_time_ticks: Some(15_i64 * 10_000_000),
+            media_streams: vec![api::MediaStream {
+                type_: api::MediaStreamType::Video,
+                codec: Some("h264".to_string()),
+                index: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let all = vec![primary.clone()];
+        let rejected = probe_with_fallback_options(
+            primary,
+            Some(url),
+            10,
+            false,
+            0,
+            &all,
+            false,
+            true,
+            3000,
+            &db,
+            queued_probe(vec![Ok((short_clip, Default::default()))]),
+        )
+        .await;
+        assert!(
+            rejected.is_err(),
+            "non-downloading short clip (500.mp4) must be rejected even when specifically requested"
+        );
+    }
+
     #[tokio::test]
     async fn no_url_stream_not_counted_as_attempt() {
         let db = test_db().await;
@@ -3261,6 +3566,29 @@ mod probe_tests {
         );
         // Nothing left to change: no second database write.
         assert!(!super::apply_hls_renditions(&mut info, &[]));
+    }
+
+    #[test]
+    fn identical_renditions_do_not_rewrite_probe_data() {
+        use crate::playback::hls_master::SubtitleRendition;
+        let rendition = SubtitleRendition {
+            group_id: Some("subs".into()),
+            name: Some("English".into()),
+            language: Some("en".into()),
+            is_default: false,
+            is_forced: false,
+            uri: "subs/en.m3u8".into(),
+        };
+        let mut info = api::MediaSourceInfo::default();
+        assert!(super::apply_hls_renditions(
+            &mut info,
+            std::slice::from_ref(&rendition)
+        ));
+        // A probe cache hit with the same master must not write to the DB.
+        assert!(!super::apply_hls_renditions(
+            &mut info,
+            std::slice::from_ref(&rendition)
+        ));
     }
 
     #[test]

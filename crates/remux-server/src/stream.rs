@@ -308,11 +308,13 @@ impl StreamDescriptor {
         }
     }
 
-    /// Fetch an HLS playlist through the stream proxy's HTTP client,
-    /// forwarding the stream's configured request headers. Returns the body
-    /// together with the final URL after redirects, which relative playlist
-    /// URIs must resolve against.
+    /// Fetch an HLS playlist through the HLS upstream client, which sends the
+    /// stream's configured request headers only to the source's own origin,
+    /// checks every redirect hop, caps the body and bounds the request in
+    /// time. Returns the body together with the final URL after redirects,
+    /// which relative playlist URIs must resolve against.
     pub async fn fetch_playlist_text(&self) -> anyhow::Result<(String, url::Url)> {
+        use crate::playback::hls_upstream::{HlsUpstream, PLAYLIST_MAX_BYTES};
         let Self::Http {
             url,
             request_headers,
@@ -321,26 +323,12 @@ impl StreamDescriptor {
         else {
             anyhow::bail!("only an HTTP source can be fetched as a playlist");
         };
-        let mut request = STREAM_PROXY_CLIENT.get(url);
-        for (name, value) in request_headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        let response = request
-            .send()
-            .await?;
-        if !response
-            .status()
-            .is_success()
-        {
-            anyhow::bail!("upstream playlist request failed: {}", response.status());
-        }
-        let final_url = response
-            .url()
-            .clone();
-        let body = response
-            .text()
-            .await?;
-        Ok((body, final_url))
+        let target = url::Url::parse(url)?;
+        let upstream = HlsUpstream::new(url, request_headers.clone())
+            .ok_or_else(|| anyhow::anyhow!("invalid stream URL"))?;
+        upstream
+            .get_text(&target, PLAYLIST_MAX_BYTES)
+            .await
     }
 
     /// The raw HTTP URL for `Http` variants, or `None` for everything else.
@@ -423,6 +411,41 @@ impl StreamDescriptor {
                 .iter()
                 .any(|magic| head.starts_with(magic)),
         )
+    }
+
+    /// Whether this descriptor is an HTTP stream that resolves (directly or via
+    /// redirect) to AIOStreams's `"downloading.mp4"` caching clip.
+    pub(crate) async fn resolves_to_downloading_clip(&self) -> bool {
+        let Self::Http {
+            url,
+            request_headers,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if let Ok(parsed) = reqwest::Url::parse(url)
+            && is_aiostreams_downloading_clip(&parsed)
+        {
+            return true;
+        }
+        let mut request = AVAILABILITY_CLIENT.get(url);
+        for (key, value) in request_headers {
+            request = request.header(key.as_str(), value.as_str());
+        }
+        request = request.header(http::header::RANGE, "bytes=0-7");
+        match request
+            .send()
+            .await
+        {
+            Ok(response) => {
+                response
+                    .status()
+                    .is_success()
+                    && is_aiostreams_downloading_clip(response.url())
+            }
+            Err(_) => false,
+        }
     }
 
     /// Instantiate the runtime service for self-contained variants.
@@ -556,6 +579,21 @@ const LISTED_SIZE_ROUNDING_FLOOR: u64 = (1 << 30) / 200;
 impl StreamInfo {
     pub fn is_p2p(&self) -> bool {
         matches!(self.descriptor, StreamDescriptor::Torrent { .. })
+    }
+
+    /// Whether this stream represents an uncached debrid release (the debrid
+    /// service does not hold it yet, so opening it may queue a download or
+    /// serve a temporary caching clip).
+    pub fn is_uncached_debrid(&self) -> bool {
+        !self
+            .descriptor
+            .is_local()
+            && !matches!(self.descriptor, StreamDescriptor::Opendal { .. })
+            && self.service_cached != Some(true)
+            && (self.service_cached == Some(false)
+                || self
+                    .service_id
+                    .is_some())
     }
 
     /// True when the file is fetched as it is, with no service in between:
@@ -793,6 +831,13 @@ fn is_aiostreams_error_clip(url: &reqwest::Url) -> bool {
         .is_some_and(|(_, clip)| AIOSTREAMS_ERROR_CLIPS.contains(&clip))
 }
 
+/// Whether `url` (after redirects) is AIOStreams's `"downloading.mp4"` clip.
+fn is_aiostreams_downloading_clip(url: &reqwest::Url) -> bool {
+    url.path()
+        .rsplit_once("/static/")
+        .is_some_and(|(_, clip)| clip == "downloading.mp4")
+}
+
 /// Archive signatures (RAR, 7z, ZIP) occasionally served by debrid links in
 /// place of the video file; ffmpeg cannot play them.
 const ARCHIVE_MAGIC: &[&[u8]] =
@@ -864,10 +909,29 @@ impl TorrentSource {
 }
 
 impl HttpSource {
+    pub(crate) async fn serve_with_downloading_clip(
+        &self,
+        headers: &HeaderMap,
+        allow_downloading_clip: bool,
+    ) -> Result<Response> {
+        self.serve_inner_with(headers, false, allow_downloading_clip)
+            .await
+    }
+
     async fn serve_inner(
         &self,
         headers: &HeaderMap,
         bound_finite_ranges: bool,
+    ) -> Result<Response> {
+        self.serve_inner_with(headers, bound_finite_ranges, false)
+            .await
+    }
+
+    async fn serve_inner_with(
+        &self,
+        headers: &HeaderMap,
+        bound_finite_ranges: bool,
+        allow_downloading_clip: bool,
     ) -> Result<Response> {
         let requested_range = bound_finite_ranges
             .then(|| {
@@ -901,8 +965,12 @@ impl HttpSource {
             .context_bad_request("upstream request failed")?;
 
         // A resolve can fail after any liveness check; AIOStreams then
-        // redirects to an error clip, which is not the release.
-        if is_aiostreams_error_clip(upstream.url()) {
+        // redirects to an error clip, which is not the release. Allow
+        // `downloading.mp4` only when explicitly serving an uncached stream.
+        if is_aiostreams_error_clip(upstream.url())
+            && !(allow_downloading_clip
+                && is_aiostreams_downloading_clip(upstream.url()))
+        {
             return Err(anyhow::anyhow!(
                 "upstream redirected to an AIOStreams error clip"
             ))
@@ -2056,5 +2124,122 @@ mod tests {
             assert!(!si.is_other_file(None));
         }
         assert!(!indexed.is_other_file(Some(smaller)));
+    }
+
+    #[tokio::test]
+    async fn static_stream_allows_downloading_clip_only_when_permitted() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/uncached");
+            then.status(307)
+                .header("Location", "/static/downloading.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/downloading.mp4");
+            then.status(200)
+                .body("caching clip");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/hard-error");
+            then.status(307)
+                .header("Location", "/static/500.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/500.mp4");
+            then.status(200)
+                .body("error clip");
+        });
+
+        let uncached = HttpSource {
+            url: server.url("/playback/uncached"),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+        let blocked = uncached
+            .serve_with_downloading_clip(&http::HeaderMap::new(), false)
+            .await
+            .err()
+            .expect("cached/download path must reject downloading.mp4");
+        assert_eq!(blocked.status(), http::StatusCode::BAD_GATEWAY);
+
+        let allowed = uncached
+            .serve_with_downloading_clip(&http::HeaderMap::new(), true)
+            .await
+            .expect("explicit uncached playback should serve downloading.mp4");
+        assert_eq!(allowed.status(), http::StatusCode::OK);
+
+        let hard_error = HttpSource {
+            url: server.url("/playback/hard-error"),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+        let still_blocked = hard_error
+            .serve_with_downloading_clip(&http::HeaderMap::new(), true)
+            .await
+            .err()
+            .expect(
+                "hard error clips remain blocked even when downloading.mp4 is allowed",
+            );
+        assert_eq!(still_blocked.status(), http::StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn resolves_to_downloading_clip_matches_redirect_and_rejects_other_clips() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/evicted");
+            then.status(307)
+                .header("Location", "/static/downloading.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/downloading.mp4");
+            then.status(200)
+                .body("caching clip");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/error");
+            then.status(307)
+                .header("Location", "/static/500.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/500.mp4");
+            then.status(200)
+                .body("error clip");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/movie.mp4");
+            then.status(200)
+                .body("real movie");
+        });
+
+        assert!(
+            StreamDescriptor::http(server.url("/playback/evicted"))
+                .resolves_to_downloading_clip()
+                .await
+        );
+        assert!(
+            StreamDescriptor::http(server.url("/static/downloading.mp4"))
+                .resolves_to_downloading_clip()
+                .await
+        );
+        assert!(
+            !StreamDescriptor::http(server.url("/playback/error"))
+                .resolves_to_downloading_clip()
+                .await
+        );
+        assert!(
+            !StreamDescriptor::http(server.url("/movie.mp4"))
+                .resolves_to_downloading_clip()
+                .await
+        );
     }
 }
