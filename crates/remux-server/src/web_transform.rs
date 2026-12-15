@@ -241,6 +241,24 @@ mod tests {
         }
     }
 
+    /// The two subtitle fixes are independent injections: the Safari/iOS
+    /// master-URL rewrite for native HLS, and the hls.js track selection for
+    /// browsers. A served page must carry both.
+    #[tokio::test]
+    async fn both_subtitle_patches_are_injected_into_served_pages() {
+        let res = get(&dir(), "/").await;
+        assert_eq!(res.status(), http::StatusCode::OK);
+        let body = res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("remuxSubtitleMasterUrl"), "{html}");
+        assert!(html.contains("hlsTrackIndex"), "{html}");
+    }
+
     #[tokio::test]
     async fn assets_keep_conditional_requests() {
         let res = get(&dir(), "/app.js").await;
