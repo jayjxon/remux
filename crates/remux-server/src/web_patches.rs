@@ -733,6 +733,69 @@ pub static JS: &str = r#"
   processRoot(document.body);
 }());
 
+// jellyfin-web has no handler for SubtitleDeliveryMethod=Hls: its own cue
+// renderer only knows DeliveryUrl tracks, and hls.js only loads a subtitle
+// rendition once its track is selected. Watch the subtitle action sheet (the
+// one with an "Off" entry) and mirror the chosen stream index onto hls.js's
+// matching subtitle track, matched through our /subs/{index}/ route.
+(function () {
+  var wanted = null; // null: untouched, -1: off, >= 0: MediaStream index
+
+  function hlsTrackIndex(hls, streamIndex) {
+    var tracks = hls.subtitleTracks || [];
+    for (var i = 0; i < tracks.length; i++) {
+      var m = /\/subs\/(?:upstream\/)?(\d+)\//i.exec(tracks[i].url || '');
+      if (m && parseInt(m[1], 10) === streamIndex) return i;
+    }
+    return -1;
+  }
+
+  function sync() {
+    if (wanted === null) return;
+    var videos = document.querySelectorAll('video');
+    for (var v = 0; v < videos.length; v++) {
+      var hls = videos[v]._hlsPlayer;
+      if (!hls) continue;
+      if (wanted < 0) {
+        hls.subtitleTrack = -1;
+        hls.subtitleDisplay = false;
+        continue;
+      }
+      var index = hlsTrackIndex(hls, wanted);
+      if (index < 0) continue;
+      hls.subtitleTrack = index;
+      hls.subtitleDisplay = true;
+    }
+  }
+
+  document.addEventListener('click', function (event) {
+    var item = event.target && event.target.closest ? event.target.closest('.actionSheetMenuItem') : null;
+    if (!item || !item.parentElement) return;
+    // The subtitle sheet is the one with an "Off" entry; audio and quality
+    // sheets also carry numeric data-ids.
+    if (!item.parentElement.querySelector('.actionSheetMenuItem[data-id="-1"]')) return;
+    var id = parseInt(item.getAttribute('data-id'), 10);
+    if (isNaN(id)) return;
+    if (id < 0) {
+      wanted = -1;
+    } else {
+      var found = false;
+      var videos = document.querySelectorAll('video');
+      for (var v = 0; v < videos.length && !found; v++) {
+        var hls = videos[v]._hlsPlayer;
+        if (hls && hlsTrackIndex(hls, id) >= 0) {
+          wanted = id;
+          found = true;
+        }
+      }
+      if (!found) return;
+    }
+    sync();
+  }, true);
+
+  setInterval(sync, 1000);
+}());
+
 "#;
 
 #[cfg(test)]
@@ -750,6 +813,20 @@ mod tests {
         assert!(JS.contains("f._remuxItemId = capturedIdNoDash;"));
         assert!(JS.contains("if (isCurrentPage() && pageShowsItem()) {"));
         assert!(JS.contains("return self.getJSON(baseUrl);"));
+    }
+
+    /// jellyfin-web drops DeliveryMethod=Hls streams from its own cue
+    /// renderer, and hls.js only loads a rendition once its track is
+    /// selected: the patch has to select it from the master URL.
+    #[test]
+    fn hls_subtitle_selection_reaches_the_hls_js_track() {
+        assert!(JS.contains("function hlsTrackIndex(hls, streamIndex)"));
+        assert!(JS.contains("/\\/subs\\/(?:upstream\\/)?(\\d+)\\//i"));
+        assert!(JS.contains("hls.subtitleTrack = index;"));
+        assert!(JS.contains("hls.subtitleDisplay = true;"));
+        // The subtitle sheet is recognised by its Off entry, not its
+        // (translated) title.
+        assert!(JS.contains(".actionSheetMenuItem[data-id=\"-1\"]"));
     }
 
     #[test]
