@@ -42,6 +42,15 @@ pub static CSS: &str = r##"
   html.layout-tv .skinHeader [role="button"] {
     pointer-events: auto !important;
   }
+
+  /* ── Subtitles: legible native-track captions ─────────────────── */
+  /* Jellyfin's stylesheet makes ::cue transparent (its custom renderer
+     supplies backgrounds from appearance settings), but HLS-rendition
+     tracks render through ::cue directly: white text at network
+     placements like line:80% then vanishes over bright lower-thirds
+     (CBS News HD's white banner). Give native cues the standard
+     caption background. */
+  video::cue { background-color: rgba(0, 0, 0, 0.75); }
 "##;
 
 /// JS injected before `</body>` of every HTML response.
