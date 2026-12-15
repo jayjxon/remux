@@ -50,7 +50,7 @@ pub static CSS: &str = r##"
      placements like line:80% then vanishes over bright lower-thirds
      (CBS News HD's white banner). Give native cues the standard
      caption background. */
-  video::cue { background-color: rgba(0, 0, 0, 0.75); }
+  video.htmlvideoplayer::cue { background-color: rgba(0, 0, 0, 0.75) !important; }
 "##;
 
 /// JS injected before `</body>` of every HTML response.
