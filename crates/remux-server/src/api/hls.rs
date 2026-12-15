@@ -2014,12 +2014,36 @@ async fn upstream_subtitle_playlist_proxy(
         .ctx
         .sessions
         .ping(play_session_id);
-    let Ok((source, playlist)) =
+    let Ok((source, mut playlist)) =
         rendition_playlist_with_retry(state, index, play_session_id).await
     else {
         return Ok(None);
     };
     require_proxyable_playlist(&playlist.0)?;
+    // A rendition that just started (or churned) can be empty for a few
+    // seconds. An empty media playlist is not playable and some clients
+    // (Roku) retry it a few times and then abort the whole playback, so
+    // wait for its first segment the way the video playlist waits for one.
+    if crate::playback::hls_master::subtitle_segments(&playlist.0).is_empty() {
+        for _ in 0..16 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            state
+                .ctx
+                .sessions
+                .ping(play_session_id);
+            match rendition_playlist_with_retry(state, index, play_session_id).await {
+                Ok((_, fresh)) => {
+                    playlist = fresh;
+                    if !crate::playback::hls_master::subtitle_segments(&playlist.0)
+                        .is_empty()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
     let encoded_session =
         crate::playback::hls_master::encode_uri_component(play_session_id);
     // A live rendition is renumbered into the video playlist's sequence
@@ -2242,6 +2266,10 @@ pub async fn subtitle_rendition_segment(
             source.segment_container,
         )
     };
+    // One cue per settled screen: the upstream stream repaints a roll-up
+    // caption every few frames, which clients either flicker through or
+    // drop half of.
+    let body = hls_master::coalesce_repaint_cues(&body);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/vtt; charset=utf-8")
@@ -3605,11 +3633,13 @@ pub async fn hls_subtitle_segment(
         window_start_ticks,
     )
     .await;
-    let body = crate::api::subtitles::render_vtt_segment(
-        &cues,
-        window_start_ticks / 10_000,
-        window_end_ticks / 10_000,
-        offset,
+    let body = crate::playback::hls_master::coalesce_repaint_cues(
+        &crate::api::subtitles::render_vtt_segment(
+            &cues,
+            window_start_ticks / 10_000,
+            window_end_ticks / 10_000,
+            offset,
+        ),
     );
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -3707,11 +3737,13 @@ async fn upstream_hls_subtitle_segment(
             return Ok(not_found_response());
         }
     };
-    let body = crate::api::subtitles::render_vtt_segment(
-        &cues,
-        window_start_ms,
-        window_end_ms,
-        offset,
+    let body = crate::playback::hls_master::coalesce_repaint_cues(
+        &crate::api::subtitles::render_vtt_segment(
+            &cues,
+            window_start_ms,
+            window_end_ms,
+            offset,
+        ),
     );
     Ok(Response::builder()
         .status(StatusCode::OK)

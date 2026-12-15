@@ -373,6 +373,151 @@ fn yes_no(value: bool) -> &'static str {
     if value { "YES" } else { "NO" }
 }
 
+/// One cue of a WebVTT segment body, kept verbatim apart from its times.
+#[derive(Debug, Clone, PartialEq)]
+struct RepaintCue {
+    start: f64,
+    end: f64,
+    /// Everything after the end timestamp on the timing line (`line:80% …`).
+    settings: String,
+    lines: Vec<String>,
+}
+
+/// Collapses a live caption segment's repaint chain into one cue per settled
+/// screen.
+///
+/// CEA-608 roll-up captions arrive as a cue per paint: every character adds a
+/// cue that replaces the previous screen, so a segment is dozens of 30 ms
+/// cues. Players can't repaint that fast - they flicker, or drop updates and
+/// show half-built lines. Each run of consecutive cues that continues the
+/// previous text (a growing line, or the screen scrolled by a line) is
+/// replaced by one cue that keeps the run's first start, the last cue's end,
+/// settings and text: the settled screen shows for the whole run instead.
+pub(crate) fn coalesce_repaint_cues(vtt: &str) -> String {
+    let mut header: Vec<&str> = Vec::new();
+    let mut cues: Vec<RepaintCue> = Vec::new();
+    let mut current: Option<RepaintCue> = None;
+    for line in vtt.lines() {
+        let trimmed = clean_line(line);
+        if let Some((start, rest)) = trimmed.split_once("-->") {
+            if let Some(cue) = current.take() {
+                cues.push(cue);
+            }
+            let Some(start) = parse_vtt_time(start.trim()) else {
+                return vtt.to_string();
+            };
+            let rest = rest.trim();
+            let (end, settings) = match rest.split_once(char::is_whitespace) {
+                Some((end, settings)) => (end, settings),
+                None => (rest, ""),
+            };
+            let Some(end) = parse_vtt_time(end) else {
+                return vtt.to_string();
+            };
+            current = Some(RepaintCue {
+                start,
+                end,
+                settings: if settings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {settings}")
+                },
+                lines: Vec::new(),
+            });
+        } else if trimmed.is_empty() {
+            if let Some(cue) = current.take() {
+                cues.push(cue);
+            }
+        } else if let Some(cue) = current.as_mut() {
+            cue.lines
+                .push(line.to_string());
+        } else {
+            header.push(line);
+        }
+    }
+    if let Some(cue) = current.take() {
+        cues.push(cue);
+    }
+    if cues.is_empty() {
+        return vtt.to_string();
+    }
+    let total = cues.len();
+    let mut merged: Vec<RepaintCue> = Vec::with_capacity(cues.len());
+    for cue in cues {
+        if let Some(last) = merged.last_mut()
+            && cue.start <= last.end + 0.05
+            && continues_screen(&last.lines, &cue.lines)
+        {
+            last.end = cue.end;
+            last.settings = cue.settings;
+            last.lines = cue.lines;
+            continue;
+        }
+        merged.push(cue);
+    }
+    if merged.len() == total {
+        return vtt.to_string();
+    }
+    let mut out = String::with_capacity(vtt.len());
+    for line in header {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    for cue in merged {
+        out.push_str(&format_vtt_timestamp(cue.start));
+        out.push_str(" --> ");
+        out.push_str(&format_vtt_timestamp(cue.end));
+        out.push_str(&cue.settings);
+        out.push('\n');
+        for line in cue.lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether `next` is the same caption screen as `prev`, one paint later:
+/// identical text, `prev` grown into `next`, or the screen scrolled so the
+/// tail of `prev` opens `next`.
+fn continues_screen(prev: &[String], next: &[String]) -> bool {
+    let words = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .flat_map(|line| {
+                line.split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let a = words(prev);
+    let b = words(next);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    // A line being typed or erased: one text is a prefix of the other.
+    let (joined_a, joined_b) = (a.join(" "), b.join(" "));
+    if joined_a == joined_b
+        || joined_b.starts_with(&joined_a)
+        || joined_a.starts_with(&joined_b)
+    {
+        return true;
+    }
+    // Roll-up scroll: the last line of the old screen is the first line of
+    // the new one, so a run of words is shared between the two.
+    let max = a
+        .len()
+        .min(b.len());
+    (2..=max)
+        .rev()
+        .any(|k| a[a.len() - k..] == b[..k])
+}
+
 /// An HLS quoted-string value with its quote-breaking characters removed.
 fn sanitize_attribute_value(value: &str) -> String {
     value
@@ -1845,5 +1990,71 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn repaint_chain_collapses_to_the_settled_screen() {
+        let vtt = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n\
+00:00:10.000 --> 00:00:10.033 line:80% position:0% align:start size:100%\nHELLO\n\n\
+00:00:10.033 --> 00:00:10.066 line:80% position:0% align:start size:100%\nHELLO TH\n\n\
+00:00:10.066 --> 00:00:11.000 line:80% position:0% align:start size:100%\nHELLO THERE\n\n\
+00:00:11.000 --> 00:00:12.500 line:80% position:0% align:start size:100%\nANOTHER SENTENCE\n";
+        let out = coalesce_repaint_cues(vtt);
+        assert!(out.starts_with(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n"
+        ));
+        assert_eq!(
+            out,
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n\
+00:00:10.000 --> 00:00:11.000 line:80% position:0% align:start size:100%\nHELLO THERE\n\n\
+00:00:11.000 --> 00:00:12.500 line:80% position:0% align:start size:100%\nANOTHER SENTENCE\n\n"
+        );
+    }
+
+    #[test]
+    fn scrolled_screen_continues_the_previous_one() {
+        // Roll-up: line 2 of the old screen becomes line 1 of the new one.
+        let prev = vec!["GOING ON. NOW.".to_string(), "MORIARTY, THE".to_string()];
+        let next = vec!["MORIARTY, THE".to_string(), "PROSECUTOR WHO".to_string()];
+        assert!(continues_screen(&prev, &next));
+        let unrelated =
+            vec!["WEATHER TOMORROW".to_string(), "SUNNY AND WARM".to_string()];
+        assert!(!continues_screen(&prev, &unrelated));
+    }
+
+    /// Timing check for a large segment: run with
+    /// `cargo test -p remux-server --lib coalescing_scales -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn coalescing_scales() {
+        let mut vtt = String::from(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n",
+        );
+        let mut t = 0.0;
+        for i in 0..4000 {
+            vtt.push_str(&format!(
+                "00:{:02}:{:06.3} --> 00:{:02}:{:06.3} line:80%\nLINE {} GROWS\n\n",
+                (t as u32) / 60,
+                t % 60.0,
+                (t as u32) / 60,
+                (t + 0.033) % 60.0,
+                i
+            ));
+            t += 0.033;
+        }
+        let start = std::time::Instant::now();
+        let out = coalesce_repaint_cues(&vtt);
+        let elapsed = start.elapsed();
+        println!("4000 cues -> {} bytes in {elapsed:?}", out.len());
+        assert!(elapsed < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn coalescing_keeps_non_caption_bodies_intact() {
+        let plain = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n";
+        assert_eq!(coalesce_repaint_cues(plain), plain);
+        // A body without a parseable timing line is passed through.
+        let odd = "WEBVTT\n\nnot a cue\n";
+        assert_eq!(coalesce_repaint_cues(odd), odd);
     }
 }
