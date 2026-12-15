@@ -738,8 +738,40 @@ pub static JS: &str = r#"
 // rendition once its track is selected. Watch the subtitle action sheet (the
 // one with an "Off" entry) and mirror the chosen stream index onto hls.js's
 // matching subtitle track, matched through our /subs/{index}/ route.
+//
+// Nothing else selects the track: PlaybackInfo resolves no default subtitle
+// for these sources, so a viewer whose subtitle mode asks for subtitles still
+// starts with `hls.subtitleTrack == -1` and never requests the rendition.
+// Mirror that mode too, so it works without opening the menu first.
 (function () {
   var wanted = null; // null: untouched, -1: off, >= 0: MediaStream index
+  var subtitleMode = null; // the user's SubtitleMode, once its user is loaded
+
+  function loadSubtitleMode() {
+    if (subtitleMode !== null) return;
+    try {
+      var client = window.ApiClient;
+      if (!client || typeof client.getCurrentUser !== 'function') return;
+      Promise.resolve(client.getCurrentUser()).then(function (user) {
+        var configuration = user && user.Configuration;
+        var mode = configuration && configuration.SubtitleMode;
+        if (typeof mode === 'string' && subtitleMode === null) subtitleMode = mode;
+      }).catch(function () {});
+    } catch (e) {}
+  }
+
+  // The stream index hls.js advertises for our rendition, or -1 for off.
+  function autoIndex(hls) {
+    loadSubtitleMode();
+    if (subtitleMode === null) return null;
+    if (subtitleMode === 'None') return -1;
+    var tracks = hls.subtitleTracks || [];
+    for (var i = 0; i < tracks.length; i++) {
+      var match = /\/subs\/(?:upstream\/)?(\d+)\//i.exec(tracks[i].url || '');
+      if (match) return parseInt(match[1], 10);
+    }
+    return null;
+  }
 
   function hasSubtitleTrackSetter(candidate) {
     if (!candidate) return false;
@@ -832,12 +864,27 @@ pub static JS: &str = r#"
   }
 
   function sync() {
-    if (wanted === null) return;
     var videos = document.querySelectorAll('video');
     for (var v = 0; v < videos.length; v++) {
       var hls = hlsInstance(videos[v]);
       if (!hls) continue;
       try {
+        if (wanted === null) {
+          // No choice yet: follow the user's subtitle mode for this player, so
+          // a new item picks its own rendition index.
+          var auto = autoIndex(hls);
+          if (auto === null) continue;
+          if (auto < 0) {
+            hls.subtitleTrack = -1;
+            hls.subtitleDisplay = false;
+            continue;
+          }
+          var autoTrack = hlsTrackIndex(hls, auto);
+          if (autoTrack < 0) continue;
+          hls.subtitleTrack = autoTrack;
+          hls.subtitleDisplay = true;
+          continue;
+        }
         if (wanted < 0) {
           hls.subtitleTrack = -1;
           hls.subtitleDisplay = false;
@@ -992,6 +1039,22 @@ mod tests {
         // The attachMedia bridge stamps the plugin instance onto the element.
         assert!(JS.contains("proto.attachMedia = function (media)"));
         assert!(JS.contains("media._hlsPlayer = this;"));
+    }
+
+    /// PlaybackInfo resolves no default subtitle for these sources, so the
+    /// patch has to enable the rendition itself when the viewer's subtitle
+    /// mode asks for subtitles.
+    #[test]
+    fn subtitle_mode_selects_the_rendition_before_any_manual_choice() {
+        assert!(JS.contains("function autoIndex(hls)"));
+        assert!(JS.contains("function loadSubtitleMode()"));
+        assert!(JS.contains("client.getCurrentUser()"));
+        assert!(JS.contains("configuration.SubtitleMode"));
+        assert!(JS.contains("if (subtitleMode === 'None') return -1;"));
+        assert!(JS.contains("if (wanted === null) {"));
+        assert!(JS.contains("var autoTrack = hlsTrackIndex(hls, auto);"));
+        // An untouched player follows the mode; a manual choice still wins.
+        assert!(JS.contains("wanted = -1;"));
     }
 
     /// Chrome only paints a track whose cues existed when the track started
