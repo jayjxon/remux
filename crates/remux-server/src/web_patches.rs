@@ -746,12 +746,17 @@ pub static JS: &str = r#"
 (function () {
   var wanted = null; // null: untouched, -1: off, >= 0: MediaStream index
   var subtitleMode = null; // the user's SubtitleMode, once its user is loaded
+  var modeAttempts = 0;
 
   function loadSubtitleMode() {
     if (subtitleMode !== null) return;
+    // sync() runs every second: stop asking after a few failures instead of
+    // hammering the API for a user that never answers.
+    if (modeAttempts >= 5) return;
     try {
       var client = window.ApiClient;
       if (!client || typeof client.getCurrentUser !== 'function') return;
+      modeAttempts += 1;
       Promise.resolve(client.getCurrentUser()).then(function (user) {
         var configuration = user && user.Configuration;
         var mode = configuration && configuration.SubtitleMode;
