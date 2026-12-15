@@ -879,6 +879,62 @@ pub static JS: &str = r#"
   setInterval(sync, 1000);
 }());
 
+// Chrome builds a text track's cue boxes the first time it shows the track and
+// only paints cues that already exist at that moment: hls.js does the
+// opposite, selecting a rendition and appending its cues to a track that is
+// already showing, so a live stream loads live cues that never become
+// visible. Chrome also resolves ::cue styles when those boxes are built, which
+// drops our caption background. Cycle the mode once per track when its first
+// cue arrives, re-asserting the cue stylesheet first so the rebuilt boxes pick
+// it up.
+(function () {
+  var STYLE_ID = 'remux-cue-style';
+  var CUE_CSS =
+    'video.htmlvideoplayer::cue{background-color:rgba(0,0,0,.75) !important;}';
+  var rebuilt = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+  function assertCueStyle() {
+    var stale = document.getElementById(STYLE_ID);
+    if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+    var style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = CUE_CSS;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function showCues(track) {
+    assertCueStyle();
+    try {
+      track.mode = 'hidden';
+      setTimeout(function () {
+        try { track.mode = 'showing'; } catch (e) {}
+      }, 0);
+    } catch (e) {}
+  }
+
+  function repaint() {
+    var videos = document.querySelectorAll('video');
+    for (var v = 0; v < videos.length; v++) {
+      var tracks = videos[v].textTracks;
+      for (var i = 0; i < tracks.length; i++) {
+        var track = tracks[i];
+        if (track.kind !== 'subtitles' && track.kind !== 'captions') continue;
+        if (track.mode !== 'showing') continue;
+        // Wait for the first cue: showing an empty track is exactly the state
+        // Chrome refuses to paint later.
+        if (!track.cues || track.cues.length === 0) continue;
+        if (rebuilt) {
+          if (rebuilt.has(track)) continue;
+          rebuilt.add(track);
+        }
+        showCues(track);
+      }
+    }
+  }
+
+  setInterval(repaint, 500);
+}());
+
 "#;
 
 #[cfg(test)]
@@ -936,6 +992,27 @@ mod tests {
         // The attachMedia bridge stamps the plugin instance onto the element.
         assert!(JS.contains("proto.attachMedia = function (media)"));
         assert!(JS.contains("media._hlsPlayer = this;"));
+    }
+
+    /// Chrome only paints a track whose cues existed when the track started
+    /// showing, and snapshots `::cue` styles at the same moment. hls.js
+    /// appends a live rendition's cues to an already-showing track, so the
+    /// patch has to cycle the mode once per track and re-assert the cue
+    /// stylesheet.
+    #[test]
+    fn native_subtitle_tracks_are_repainted_once_their_first_cue_arrives() {
+        assert!(JS.contains("function repaint()"));
+        assert!(JS.contains("function assertCueStyle()"));
+        assert!(JS.contains("document.getElementById(STYLE_ID)"));
+        assert!(JS.contains("track.mode = 'hidden';"));
+        assert!(JS.contains("track.mode = 'showing';"));
+        assert!(JS.contains("if (!track.cues || track.cues.length === 0) continue;"));
+        assert!(JS.contains("rebuilt.has(track)"));
+        assert!(JS.contains("setInterval(repaint, 500);"));
+        // The stylesheet the patch re-asserts must carry the caption
+        // background itself: the injected CSS can be superseded at cue-box
+        // build time, so it cannot be the only copy.
+        assert!(JS.contains("background-color:rgba(0,0,0,.75) !important;"));
     }
 
     #[test]
