@@ -741,6 +741,87 @@ pub static JS: &str = r#"
 (function () {
   var wanted = null; // null: untouched, -1: off, >= 0: MediaStream index
 
+  function hasSubtitleTrackSetter(candidate) {
+    if (!candidate) return false;
+    try {
+      var descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(candidate), 'subtitleTrack');
+      return !!(descriptor && descriptor.set);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function hasSubtitleTrack(candidate) {
+    if (!candidate) return false;
+    try { return 'subtitleTrack' in candidate; } catch (e) { return false; }
+  }
+
+  function addCandidate(list, value) {
+    if (!value) return;
+    list.push(value);
+    if (value._hlsPlayer && value._hlsPlayer !== value) list.push(value._hlsPlayer);
+  }
+
+  // jellyfin-web keeps hls.js on the htmlVideoPlayer plugin instance
+  // (this._hlsPlayer in 12.4), not on the <video> element. Probe both, plus
+  // whatever a build exposes on window, and prefer a real subtitleTrack
+  // setter over a lookalike object.
+  function hlsInstance(video) {
+    var candidates = [];
+    addCandidate(candidates, video && video._hlsPlayer);
+    addCandidate(candidates, video && video._player);
+    addCandidate(candidates, video && video.player);
+    var manager = window.playbackManager || window._playbackManager || window.mediaPlayer;
+    addCandidate(candidates, manager);
+    try {
+      addCandidate(candidates, manager && manager._currentPlayer);
+      if (manager && typeof manager.currentPlayer === 'function') addCandidate(candidates, manager.currentPlayer());
+      if (manager && typeof manager.getCurrentPlayer === 'function') addCandidate(candidates, manager.getCurrentPlayer());
+    } catch (e) {}
+    addCandidate(candidates, window.HtmlVideoPlayer);
+    addCandidate(candidates, window.htmlVideoPlayer);
+    var fallback = null;
+    for (var i = 0; i < candidates.length; i++) {
+      if (hasSubtitleTrackSetter(candidates[i])) return candidates[i];
+      if (!fallback && hasSubtitleTrack(candidates[i])) fallback = candidates[i];
+    }
+    return fallback;
+  }
+
+  // The plugin instance is private, so also stamp the element when hls.js
+  // attaches: window.Hls is assigned just before the player is constructed,
+  // so wrapping attachMedia reaches every instance without touching
+  // jellyfin-web's modules.
+  function bindAttachedPlayers(Hls) {
+    try {
+      var proto = Hls && Hls.prototype;
+      if (!proto || proto._remuxAttachBound) return;
+      proto._remuxAttachBound = true;
+      var attach = proto.attachMedia;
+      if (attach) {
+        proto.attachMedia = function (media) {
+          try { if (media) media._hlsPlayer = this; } catch (e) {}
+          return attach.apply(this, arguments);
+        };
+      }
+    } catch (e) {}
+  }
+
+  try {
+    var realHls = window.Hls;
+    Object.defineProperty(window, 'Hls', {
+      configurable: true,
+      get: function () { return realHls; },
+      set: function (value) {
+        realHls = value;
+        bindAttachedPlayers(value);
+      }
+    });
+    bindAttachedPlayers(realHls);
+  } catch (e) {
+    bindAttachedPlayers(window.Hls);
+  }
+
   function hlsTrackIndex(hls, streamIndex) {
     var tracks = hls.subtitleTracks || [];
     for (var i = 0; i < tracks.length; i++) {
@@ -754,17 +835,19 @@ pub static JS: &str = r#"
     if (wanted === null) return;
     var videos = document.querySelectorAll('video');
     for (var v = 0; v < videos.length; v++) {
-      var hls = videos[v]._hlsPlayer;
+      var hls = hlsInstance(videos[v]);
       if (!hls) continue;
-      if (wanted < 0) {
-        hls.subtitleTrack = -1;
-        hls.subtitleDisplay = false;
-        continue;
-      }
-      var index = hlsTrackIndex(hls, wanted);
-      if (index < 0) continue;
-      hls.subtitleTrack = index;
-      hls.subtitleDisplay = true;
+      try {
+        if (wanted < 0) {
+          hls.subtitleTrack = -1;
+          hls.subtitleDisplay = false;
+          continue;
+        }
+        var index = hlsTrackIndex(hls, wanted);
+        if (index < 0) continue;
+        hls.subtitleTrack = index;
+        hls.subtitleDisplay = true;
+      } catch (e) {}
     }
   }
 
@@ -782,7 +865,7 @@ pub static JS: &str = r#"
       var found = false;
       var videos = document.querySelectorAll('video');
       for (var v = 0; v < videos.length && !found; v++) {
-        var hls = videos[v]._hlsPlayer;
+        var hls = hlsInstance(videos[v]);
         if (hls && hlsTrackIndex(hls, id) >= 0) {
           wanted = id;
           found = true;
@@ -827,6 +910,32 @@ mod tests {
         // The subtitle sheet is recognised by its Off entry, not its
         // (translated) title.
         assert!(JS.contains(".actionSheetMenuItem[data-id=\"-1\"]"));
+    }
+
+    /// jellyfin-web 12.4 keeps hls.js on the player plugin instance, not the
+    /// <video> element. The resolver must walk the plugin-shaped candidates
+    /// (and anything exposed on window) and prefer the object that really has
+    /// a subtitleTrack setter over a lookalike.
+    #[test]
+    fn hls_instance_lookup_prefers_a_subtitle_track_setter() {
+        assert!(JS.contains("function hlsInstance(video)"));
+        assert!(JS.contains("video && video._hlsPlayer"));
+        assert!(JS.contains("video && video._player"));
+        assert!(JS.contains("window.playbackManager"));
+        assert!(JS.contains("manager._currentPlayer"));
+        assert!(JS.contains("manager.currentPlayer()"));
+        assert!(JS.contains("window.HtmlVideoPlayer"));
+        assert!(JS.contains(
+            "Object.getOwnPropertyDescriptor(Object.getPrototypeOf(candidate), 'subtitleTrack')"
+        ));
+        assert!(JS.contains("descriptor && descriptor.set"));
+        assert!(JS.contains("'subtitleTrack' in candidate"));
+        assert!(JS.contains(
+            "if (hasSubtitleTrackSetter(candidates[i])) return candidates[i];"
+        ));
+        // The attachMedia bridge stamps the plugin instance onto the element.
+        assert!(JS.contains("proto.attachMedia = function (media)"));
+        assert!(JS.contains("media._hlsPlayer = this;"));
     }
 
     #[test]
