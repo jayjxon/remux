@@ -972,6 +972,7 @@ pub static JS: &str = r#"
         var track = tracks[i];
         if (track.kind !== 'subtitles' && track.kind !== 'captions') continue;
         if (track.mode !== 'showing') continue;
+        if (track.kind === 'subtitles') normalize(track, videos[v].currentTime);
         // Wait for the first cue: showing an empty track is exactly the state
         // Chrome refuses to paint later.
         if (!track.cues || track.cues.length === 0) continue;
@@ -980,6 +981,35 @@ pub static JS: &str = r#"
           rebuilt.add(track);
         }
         showCues(track);
+      }
+    }
+  }
+
+  // A live rendition's repaint of the same screen arrives as a new cue before
+  // the previous one ends, and Chrome paints every active cue, so the same
+  // lines double up on screen. Keep at most one cue of a native subtitle
+  // track visible at a time: an older cue ends where the next one starts, and
+  // a cue left empty is dropped. The captions track is not touched: hls.js's
+  // own 608 renderer overlaps one cue per line on purpose.
+  function normalize(track, now) {
+    var cues;
+    try { cues = [].slice.call(track.cues); } catch (e) { return; }
+    if (cues.length < 2) return;
+    cues.sort(function (a, b) { return a.startTime - b.startTime; });
+    for (var i = 0; i < cues.length; i++) {
+      var a = cues[i];
+      if (a.endTime < now - 1) continue;
+      for (var j = i + 1; j < cues.length; j++) {
+        var b = cues[j];
+        if (b.startTime >= a.endTime) break;
+        if (b.endTime <= b.startTime) continue;
+        if (b.startTime < a.endTime && b.endTime > a.startTime) {
+          try { a.endTime = b.startTime; } catch (e) {}
+          if (a.endTime <= a.startTime + 0.001) {
+            try { track.removeCue(a); } catch (e) {}
+            break;
+          }
+        }
       }
     }
   }
@@ -1081,6 +1111,19 @@ mod tests {
         // background itself: the injected CSS can be superseded at cue-box
         // build time, so it cannot be the only copy.
         assert!(JS.contains("background-color:rgba(0,0,0,.75) !important;"));
+    }
+
+    #[test]
+    fn overlapping_native_subtitle_cues_are_normalized() {
+        assert!(JS.contains("function normalize(track, now)"));
+        // Only the VTT rendition track is normalized: hls.js's captions
+        // renderer overlaps one cue per line by design.
+        assert!(JS.contains(
+            "if (track.kind === 'subtitles') normalize(track, videos[v].currentTime);"
+        ));
+        assert!(JS.contains("a.endTime = b.startTime;"));
+        assert!(JS.contains("track.removeCue(a);"));
+        assert!(JS.contains("if (b.startTime >= a.endTime) break;"));
     }
 
     #[test]
