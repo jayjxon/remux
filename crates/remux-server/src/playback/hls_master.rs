@@ -394,6 +394,38 @@ struct RepaintCue {
 /// replaced by one cue that keeps the run's first start, the last cue's end,
 /// settings and text: the settled screen shows for the whole run instead.
 pub(crate) fn coalesce_repaint_cues(vtt: &str) -> String {
+    let Some((header, cues)) = parse_cues(vtt) else {
+        return vtt.to_string();
+    };
+    if cues.is_empty() {
+        return vtt.to_string();
+    }
+    let total = cues.len();
+    let mut merged: Vec<RepaintCue> = Vec::with_capacity(cues.len());
+    for cue in cues {
+        if let Some(last) = merged.last_mut()
+            && cue.start <= last.end + 0.05
+            // A long-standing screen keeps its text: the new paint gets its
+            // own cue instead of showing early.
+            && (last.end - last.start <= 1.5 || last.lines == cue.lines)
+            && continues_screen(&last.lines, &cue.lines)
+        {
+            last.end = cue.end;
+            last.settings = cue.settings;
+            last.lines = cue.lines;
+            continue;
+        }
+        merged.push(cue);
+    }
+    if merged.len() == total {
+        return vtt.to_string();
+    }
+    emit_cues(&header, &merged)
+}
+
+/// A WebVTT body split into its header lines and cues, or `None` when a
+/// timing line cannot be parsed (the body is then passed through untouched).
+fn parse_cues(vtt: &str) -> Option<(Vec<&str>, Vec<RepaintCue>)> {
     let mut header: Vec<&str> = Vec::new();
     let mut cues: Vec<RepaintCue> = Vec::new();
     let mut current: Option<RepaintCue> = None;
@@ -403,17 +435,13 @@ pub(crate) fn coalesce_repaint_cues(vtt: &str) -> String {
             if let Some(cue) = current.take() {
                 cues.push(cue);
             }
-            let Some(start) = parse_vtt_time(start.trim()) else {
-                return vtt.to_string();
-            };
+            let start = parse_vtt_time(start.trim())?;
             let rest = rest.trim();
             let (end, settings) = match rest.split_once(char::is_whitespace) {
                 Some((end, settings)) => (end, settings),
                 None => (rest, ""),
             };
-            let Some(end) = parse_vtt_time(end) else {
-                return vtt.to_string();
-            };
+            let end = parse_vtt_time(end)?;
             current = Some(RepaintCue {
                 start,
                 end,
@@ -438,30 +466,11 @@ pub(crate) fn coalesce_repaint_cues(vtt: &str) -> String {
     if let Some(cue) = current.take() {
         cues.push(cue);
     }
-    if cues.is_empty() {
-        return vtt.to_string();
-    }
-    let total = cues.len();
-    let mut merged: Vec<RepaintCue> = Vec::with_capacity(cues.len());
-    for cue in cues {
-        if let Some(last) = merged.last_mut()
-            && cue.start <= last.end + 0.05
-            // A long-standing screen keeps its text: the new paint gets its
-            // own cue instead of showing early.
-            && (last.end - last.start <= 1.5 || last.lines == cue.lines)
-            && continues_screen(&last.lines, &cue.lines)
-        {
-            last.end = cue.end;
-            last.settings = cue.settings;
-            last.lines = cue.lines;
-            continue;
-        }
-        merged.push(cue);
-    }
-    if merged.len() == total {
-        return vtt.to_string();
-    }
-    let mut out = String::with_capacity(vtt.len());
+    Some((header, cues))
+}
+
+fn emit_cues(header: &[&str], cues: &[RepaintCue]) -> String {
+    let mut out = String::new();
     for line in header {
         out.push_str(line);
         out.push('\n');
@@ -469,19 +478,82 @@ pub(crate) fn coalesce_repaint_cues(vtt: &str) -> String {
     if !out.is_empty() {
         out.push('\n');
     }
-    for cue in merged {
+    for cue in cues {
         out.push_str(&format_vtt_timestamp(cue.start));
         out.push_str(" --> ");
         out.push_str(&format_vtt_timestamp(cue.end));
         out.push_str(&cue.settings);
         out.push('\n');
-        for line in cue.lines {
-            out.push_str(&line);
+        for line in &cue.lines {
+            out.push_str(line);
             out.push('\n');
         }
         out.push('\n');
     }
     out
+}
+
+/// Drops the cues a live session already showed and clips one that straddles
+/// `served_end`. Returns the body and the new cursor (the latest cue end).
+///
+/// The aligned playlist is regenerated while a client plays, so the same
+/// upstream caption sequence can be served again in a later slot with another
+/// anchor: the client appends the repeated cues after the ones it already
+/// has, and they overlap. Clients request segments in order, so anything
+/// ending at or before the last served cue's end is a repeat.
+pub(crate) fn trim_served_cues(vtt: &str, served_end: f64) -> (String, f64) {
+    let Some((header, cues)) = parse_cues(vtt) else {
+        return (vtt.to_string(), served_end);
+    };
+    let mut end = served_end;
+    let mut kept: Vec<RepaintCue> = Vec::with_capacity(cues.len());
+    let mut changed = false;
+    for mut cue in cues {
+        end = end.max(cue.end);
+        if cue.end <= served_end + 0.001 {
+            changed = true;
+            continue;
+        }
+        if cue.start < served_end {
+            cue.start = served_end;
+            changed = true;
+        }
+        kept.push(cue);
+    }
+    if !changed {
+        return (vtt.to_string(), end);
+    }
+    (emit_cues(&header, &kept), end)
+}
+
+/// Applies the served-cursor rule to one rendition segment request.
+///
+/// A segment that directly follows the last served one is trimmed against
+/// the cursor (see [`trim_served_cues`]). Anything else - the first request,
+/// a retry of the same segment, a jump or a rewind - is served whole and
+/// moves the cursor to its own end, so a client that goes back in the live
+/// window still gets its captions.
+///
+/// Returns the body and the cursor to store for the next request.
+pub(crate) fn trim_for_sequence(
+    previous: Option<&str>,
+    sequence: u64,
+    vtt: &str,
+) -> (String, String) {
+    let cursor = previous.and_then(|raw| {
+        let (last, end) = raw.split_once(':')?;
+        Some((
+            last.parse::<u64>()
+                .ok()?,
+            end.parse::<f64>()
+                .ok()?,
+        ))
+    });
+    let (body, end) = match cursor {
+        Some((last, end)) if sequence == last + 1 => trim_served_cues(vtt, end),
+        _ => trim_served_cues(vtt, 0.0),
+    };
+    (body, format!("{sequence}:{end}"))
 }
 
 /// Whether `next` is the same caption screen as `prev`, one paint later.
@@ -2066,6 +2138,47 @@ mod tests {
         let elapsed = start.elapsed();
         println!("4000 cues -> {} bytes in {elapsed:?}", out.len());
         assert!(elapsed < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn served_cues_are_trimmed_against_the_session_cursor() {
+        let vtt = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n\
+00:00:10.000 --> 00:00:11.000\nREPEAT\n\n\
+00:00:11.000 --> 00:00:12.000\nSTRADDLE\n\n\
+00:00:13.000 --> 00:00:14.000\nNEW\n";
+        // 11.5 is inside the second cue and past the first.
+        let (out, end) = trim_served_cues(vtt, 11.5);
+        assert_eq!(end, 14.0);
+        assert!(!out.contains("REPEAT"));
+        // The straddling cue is clipped to the cursor, not dropped.
+        assert!(out.contains("00:00:11.500 --> 00:00:12.000\nSTRADDLE"));
+        assert!(out.contains("00:00:13.000 --> 00:00:14.000\nNEW"));
+        assert!(out.starts_with(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n"
+        ));
+        // Nothing to trim: the body is returned untouched.
+        let (same, end) = trim_served_cues(vtt, 0.0);
+        assert_eq!(same, vtt);
+        assert_eq!(end, 14.0);
+    }
+
+    #[test]
+    fn only_the_next_segment_is_trimmed_against_the_cursor() {
+        let vtt = "WEBVTT\n\n00:00:10.000 --> 00:00:11.000\nA\n";
+        // First segment: served whole, cursor at its end.
+        let (body, cursor) = trim_for_sequence(None, 7, vtt);
+        assert_eq!(body, vtt);
+        assert_eq!(cursor, "7:11");
+        // The next one is trimmed against it (this cue already played).
+        let (body, cursor) = trim_for_sequence(Some("7:11"), 8, vtt);
+        assert!(!body.contains("A"));
+        assert_eq!(cursor, "8:11");
+        // A retry of the same segment is served whole again.
+        let (body, _) = trim_for_sequence(Some("8:11"), 8, vtt);
+        assert!(body.contains("A"));
+        // So is a jump backwards in the live window.
+        let (body, _) = trim_for_sequence(Some("8:11"), 3, vtt);
+        assert!(body.contains("A"));
     }
 
     #[test]

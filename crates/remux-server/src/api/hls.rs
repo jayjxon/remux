@@ -2270,6 +2270,22 @@ pub async fn subtitle_rendition_segment(
     // caption every few frames, which clients either flicker through or
     // drop half of.
     let body = hls_master::coalesce_repaint_cues(&body);
+    // The aligned playlist is regenerated while the client plays, so the
+    // same underlying caption can be served again in a later slot with
+    // another anchor. A client following the playlist in order already has
+    // it; trim the repeats against what this session served last.
+    let cursor_key = format!("subs-served:{play_session_id}:{index}");
+    let previous = state
+        .ctx
+        .store
+        .get::<String>(cursor_key.clone())
+        .map(|value| value.to_string());
+    let (body, cursor) =
+        hls_master::trim_for_sequence(previous.as_deref(), video_sequence, &body);
+    state
+        .ctx
+        .store
+        .save(cursor_key, cursor, std::time::Duration::from_secs(3600));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/vtt; charset=utf-8")
