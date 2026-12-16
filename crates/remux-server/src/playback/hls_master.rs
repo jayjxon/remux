@@ -980,42 +980,6 @@ pub(crate) fn rewrite_timestamp_map(
     out
 }
 
-/// A WebVTT segment whose `X-TIMESTAMP-MAP` is anchored at `mpegts`, keeping
-/// the upstream `LOCAL`.
-///
-/// hls.js computes a cue's video time as
-/// `(cue.start - LOCAL) + (MPEGTS - initPTS)/90000`, so the map must name the
-/// video PTS at the segment's local zero. When the upstream rendition and the
-/// video playlist disagree on that PTS, anchoring it to the matching video
-/// segment is what puts cues back on the video timeline. A missing map is
-/// added after `WEBVTT`.
-pub(crate) fn anchor_timestamp_map(vtt: &str, mpegts: u64) -> String {
-    let has_map = vtt
-        .lines()
-        .any(|line| clean_line(line).starts_with("X-TIMESTAMP-MAP="));
-    let mut out = String::with_capacity(vtt.len() + 64);
-    for (position, line) in vtt
-        .lines()
-        .enumerate()
-    {
-        let trimmed = clean_line(line);
-        if let Some(map) = trimmed.strip_prefix("X-TIMESTAMP-MAP=") {
-            let (_, local) = parse_timestamp_map(map);
-            let local = local.unwrap_or_else(|| "00:00:00.000".to_string());
-            out.push_str(&format!("X-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:{local}\n"));
-        } else {
-            out.push_str(line);
-            out.push('\n');
-            if position == 0 && trimmed.eq_ignore_ascii_case("WEBVTT") && !has_map {
-                out.push_str(&format!(
-                    "X-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000\n"
-                ));
-            }
-        }
-    }
-    out
-}
-
 /// Merges several upstream WebVTT segment bodies into the one segment a
 /// video slot serves, anchored at `anchor_mpegts` (the slot's first video
 /// PTS) and keeping the first body's `LOCAL`.
@@ -1886,7 +1850,8 @@ mod tests {
         assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:101"), "{out}");
         assert!(out.contains("101:0"), "{out}");
         assert!(
-            anchor_timestamp_map("WEBVTT\n", 40_540_000).contains("MPEGTS:40540000")
+            merge_anchored_segments(&["WEBVTT\n".to_string()], 40_540_000)
+                .contains("MPEGTS:40540000")
         );
     }
 
@@ -1958,23 +1923,6 @@ mod tests {
                 < out
                     .find("BYE")
                     .unwrap(),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn a_map_is_anchored_on_the_video_pts_and_keeps_local() {
-        let vtt = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:1000,LOCAL:00:00:04.000\n\n\
-            00:00:04.000 --> 00:00:05.000\nhi\n";
-        let out = anchor_timestamp_map(vtt, 9_000_000);
-        assert!(
-            out.contains("X-TIMESTAMP-MAP=MPEGTS:9000000,LOCAL:00:00:04.000"),
-            "{out}"
-        );
-        let out =
-            anchor_timestamp_map("WEBVTT\n\n00:00:00.500 --> 00:00:01.000\nhi\n", 900);
-        assert!(
-            out.contains("X-TIMESTAMP-MAP=MPEGTS:900,LOCAL:00:00:00.000"),
             "{out}"
         );
     }
@@ -2205,6 +2153,32 @@ mod tests {
         // Already sequential: untouched.
         let clean = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA\n\n00:00:02.000 --> 00:00:03.000\nB\n";
         assert_eq!(trim_overlapping_cues(clean), clean);
+    }
+
+    /// One upstream segment in a slot keeps its absolute cue times: the
+    /// header is anchored, but LOCAL moves with it so the cues do not shift
+    /// to the slot start (they often start inside it).
+    #[test]
+    fn a_single_segment_keeps_its_absolute_cue_times() {
+        let body = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:10.000\n\n\
+            00:00:12.000 --> 00:00:13.000\nHELLO\n";
+        let anchor = 1_000_000u64;
+        let out = merge_anchored_segments(&[body.to_string()], anchor);
+        // LOCAL is the first cue's frame, the map is the slot anchor.
+        assert!(
+            out.contains(&format!("MPEGTS:{anchor},LOCAL:00:00:10.000")),
+            "{out}"
+        );
+        let cue_start = out
+            .lines()
+            .find_map(|line| {
+                let (start, _) = line.split_once(" --> ")?;
+                parse_vtt_time(start)
+            })
+            .unwrap();
+        // What a client computes: anchor + (cue - LOCAL).
+        let absolute = anchor as f64 / 90_000.0 + (cue_start - 10.0);
+        assert!((absolute - 12.0).abs() < 0.001, "{absolute}");
     }
 
     #[test]

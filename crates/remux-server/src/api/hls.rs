@@ -2252,16 +2252,14 @@ pub async fn subtitle_rendition_segment(
                 .map(|entry| entry.pts)
         }) {
             Some(pts) if pts >= 0 => {
-                if bodies.len() > 1 {
-                    // Several upstream segments fall in this video slot:
-                    // merge their cues onto the slot's anchor instead of
-                    // dropping all but one.
-                    hls_master::merge_anchored_segments(&bodies, pts as u64)
-                } else if let Some(text) = bodies.first() {
-                    hls_master::anchor_timestamp_map(text, pts as u64)
-                } else {
-                    hls_master::anchor_timestamp_map("WEBVTT\n\n", pts as u64)
-                }
+                // One or several upstream segments in this video slot. The
+                // merge keeps every cue at its own absolute time (the body's
+                // timestamp map frame is preserved through the anchor), so
+                // the slot's anchor only decides the header. Replacing the
+                // map of a single body without moving its LOCAL would shift
+                // every cue by (slot anchor - body map) - several seconds
+                // when the body does not start at the slot start.
+                hls_master::merge_anchored_segments(&bodies, pts as u64)
             }
             _ => hls_master::rewrite_timestamp_map(
                 bodies
