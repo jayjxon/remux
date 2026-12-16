@@ -1023,14 +1023,16 @@ pub static JS: &str = r#"
   }
 
   // `text` is part of a screen shown before (a remapped duplicate), not a
-  // continuation of the one on screen now.
+  // continuation of the one on screen now. Only a text that is *less*
+  // complete than an earlier screen is a duplicate: a longer text that
+  // starts with an earlier one is the next paint of the same screen.
   function isOldText(history, current, text) {
     for (var i = history.length - 1; i >= 0; i--) {
       var seen = history[i];
       if (!seen || seen === current) continue;
       var a = words(seen).join(' ');
       var b = words(text).join(' ');
-      if (a.indexOf(b) === 0 || b.indexOf(a) === 0) return true;
+      if (a.indexOf(b) === 0) return true;
     }
     return false;
   }
