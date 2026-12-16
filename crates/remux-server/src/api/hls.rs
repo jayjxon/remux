@@ -1612,7 +1612,7 @@ async fn rendition_playlist(
     source: &RenditionSource,
 ) -> Result<std::sync::Arc<(String, url::Url)>> {
     use crate::playback::{hls_upstream, probe};
-    let key = format!("hls-subtitle-playlist:{}", source.url);
+    let key = subtitle_playlist_key(source);
     hls_upstream::cached(
         &state
             .ctx
@@ -1646,6 +1646,12 @@ async fn rendition_playlist(
         anyhow::anyhow!("subtitle rendition unavailable")
             .context_bad_gateway("subtitle rendition unavailable")
     })
+}
+
+/// The cache key of a rendition's media playlist, so a caller can drop a
+/// cached empty one instead of waiting out its TTL.
+fn subtitle_playlist_key(source: &RenditionSource) -> String {
+    format!("hls-subtitle-playlist:{}", source.url)
 }
 
 /// [`rendition_playlist`], retrying once from a freshly read master after a
@@ -2025,14 +2031,20 @@ async fn upstream_subtitle_playlist_proxy(
     // (Roku) retry it a few times and then abort the whole playback, so
     // wait for its first segment the way the video playlist waits for one.
     if crate::playback::hls_master::subtitle_segments(&playlist.0).is_empty() {
-        for _ in 0..16 {
+        // Drop the cached empty playlist before each retry: otherwise the
+        // wait just re-reads the same empty body for its whole TTL.
+        for _ in 0..20 {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             state
                 .ctx
                 .sessions
                 .ping(play_session_id);
-            match rendition_playlist_with_retry(state, index, play_session_id).await {
-                Ok((_, fresh)) => {
+            state
+                .ctx
+                .store
+                .delete(subtitle_playlist_key(&source));
+            match rendition_playlist(state, &source).await {
+                Ok(fresh) => {
                     playlist = fresh;
                     if !crate::playback::hls_master::subtitle_segments(&playlist.0)
                         .is_empty()

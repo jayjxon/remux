@@ -114,21 +114,19 @@ pub static JS: &str = r#"
   };
 }());
 
-// Safari/iOS plays live HLS through /live.m3u8: jellyfin-web prefetches that
-// variant playlist (to start the transcode before handing Safari a URL) and
-// then gives it to the native player. A variant playlist cannot carry
-// EXT-X-MEDIA subtitle renditions, so a selected HLS subtitle is silently
-// dropped there. The prefetch has already started the transcode when the
-// player's src is assigned, so load the master for the actual playback: it
-// lists the same variant plus the subtitle renditions. Only when a subtitle
-// was asked for, so ordinary live playback keeps the direct variant.
+// Live HLS is often played through /live.m3u8: jellyfin-web prefetches that
+// variant playlist (to start the transcode before handing the player a URL)
+// and then gives it to the player. A variant playlist cannot carry
+// EXT-X-MEDIA subtitle renditions, so an HLS subtitle can never be selected
+// there - neither at load time nor later from the subtitle menu, because the
+// player has no subtitle track to switch to. The prefetch has already
+// started the transcode when the player's src is assigned, so load the
+// master for the actual playback: it lists the same variant plus the
+// subtitle renditions.
 (function () {
-  function remuxSubtitleMasterUrl(url) {
+  function remuxLiveMasterUrl(url) {
     if (typeof url !== 'string') return url;
     if (!/\/videos\/[^/?#]+\/live\.m3u8/i.test(url)) return url;
-    var selected = /[?&]SubtitleStreamIndex=(-?\d+)/i.exec(url);
-    var hlsMethod = /[?&]SubtitleMethod=Hls\b/i.test(url);
-    if (!hlsMethod && !(selected && parseInt(selected[1], 10) >= 0)) return url;
     return url.replace(/\/live\.m3u8/i, '/master.m3u8');
   }
 
@@ -140,7 +138,7 @@ pub static JS: &str = r#"
       enumerable: src.enumerable,
       get: src.get,
       set: function (value) {
-        try { value = remuxSubtitleMasterUrl(value); } catch (e) {}
+        try { value = remuxLiveMasterUrl(value); } catch (e) {}
         return src.set.call(this, value);
       }
     });
@@ -1288,13 +1286,14 @@ mod tests {
         ));
     }
 
+    /// A variant playlist cannot carry EXT-X-MEDIA, so live playback has to
+    /// load the master for a subtitle to be selectable at all.
     #[test]
-    fn ios_live_playback_keeps_the_master_when_a_subtitle_is_selected() {
-        assert!(JS.contains("function remuxSubtitleMasterUrl(url)"));
+    fn live_playback_loads_the_master_so_subtitles_can_be_selected() {
+        assert!(JS.contains("function remuxLiveMasterUrl(url)"));
         assert!(JS.contains("/\\/videos\\/[^/?#]+\\/live\\.m3u8/i.test(url)"));
-        assert!(JS.contains("SubtitleStreamIndex=(-?\\d+)"));
-        assert!(JS.contains("SubtitleMethod=Hls"));
         assert!(JS.contains("url.replace(/\\/live\\.m3u8/i, '/master.m3u8')"));
+        assert!(JS.contains("value = remuxLiveMasterUrl(value);"));
         assert!(JS.contains(
             "Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')"
         ));
