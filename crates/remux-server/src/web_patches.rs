@@ -839,6 +839,20 @@ pub static JS: &str = r#"
           return attach.apply(this, arguments);
         };
       }
+      // hls.js loads its own playlists: a live variant URL never reaches the
+      // <video> element's src setter, so rewrite it here too. The variant
+      // cannot carry EXT-X-MEDIA subtitle renditions; the master can.
+      var load = proto.loadSource;
+      if (load) {
+        proto.loadSource = function (url) {
+          try {
+            if (typeof url === 'string' && /\/videos\/[^/?#]+\/live\.m3u8/i.test(url)) {
+              url = url.replace(/\/live\.m3u8/i, '/master.m3u8');
+            }
+          } catch (e) {}
+          return load.call(this, url);
+        };
+      }
     } catch (e) {}
   }
 
