@@ -1082,7 +1082,87 @@ pub static JS: &str = r#"
     }
   }
 
-  setInterval(repaint, 500);
+  // Cleaning the track from an interval races hls.js's appends: for up to
+  // half a second two cues are active at once and both are painted. Hook the
+  // track's own addCue instead, so every cue is checked before it lands.
+  function historyFor(track) { return shown ? (shown.get(track) || []) : []; }
+  function saveHistory(track, history) {
+    if (shown) shown.set(track, history.slice(-60));
+  }
+
+  // Returns false when `cue` should not be added at all.
+  function adopt(track, cue) {
+    if (!cue || cue.endTime <= cue.startTime) return false;
+    var history = historyFor(track);
+    var existing = [];
+    try { existing = [].slice.call(track.cues); } catch (e) {}
+    var previous = null;
+    for (var i = 0; i < existing.length; i++) {
+      var e = existing[i];
+      if (e.endTime <= e.startTime) continue;
+      if (e.endTime <= cue.startTime + 0.05 && (!previous || e.endTime > previous.endTime)) previous = e;
+    }
+    if (previous && previous.endTime < cue.startTime) {
+      var gap = cue.startTime - previous.endTime;
+      if (gap <= 2.5 && (grows(previous.text, cue.text) || scrolls(previous.text, cue.text))) {
+        try { previous.endTime = cue.startTime; } catch (e) {}
+      }
+    }
+    for (var j = 0; j < existing.length; j++) {
+      var other = existing[j];
+      if (other.endTime <= other.startTime) continue;
+      if (cue.startTime >= other.endTime || cue.endTime <= other.startTime) continue;
+      if (isOldText(history, other.text, cue.text)) return false;
+      if (other.startTime < cue.startTime) {
+        try { other.endTime = cue.startTime; } catch (e) {}
+        if (other.endTime <= other.startTime + 0.001) {
+          try { track.removeCue(other); } catch (e) {}
+        }
+      } else {
+        // The cue already in the track starts later: keep the more complete
+        // text and shorten this one to what is left.
+        var oldText = words(other.text).join(' ');
+        var newText = words(cue.text).join(' ');
+        if (newText.indexOf(oldText) === 0) {
+          try { track.removeCue(other); } catch (e) {}
+        } else {
+          cue.startTime = other.endTime;
+          if (cue.endTime <= cue.startTime) return false;
+        }
+      }
+    }
+    if (history[history.length - 1] !== cue.text) history.push(cue.text);
+    saveHistory(track, history);
+    return true;
+  }
+
+  function hook(track) {
+    if (track.__remuxHooked) return;
+    track.__remuxHooked = true;
+    var add = track.addCue.bind(track);
+    track.addCue = function (cue) {
+      if (!adopt(track, cue)) return;
+      return add(cue);
+    };
+  }
+
+  function watch() {
+    repaint();
+    var videos = document.querySelectorAll('video');
+    for (var v = 0; v < videos.length; v++) {
+      var tracks = videos[v].textTracks;
+      for (var i = 0; i < tracks.length; i++) {
+        var track = tracks[i];
+        if (track.kind !== 'subtitles') continue;
+        if (track.__remuxHooked) continue;
+        hook(track);
+        // Whatever hls.js appended before the hook existed.
+        normalize(track, videos[v].currentTime);
+      }
+    }
+  }
+
+  setInterval(watch, 500);
 }());
 
 "#;
@@ -1174,7 +1254,11 @@ mod tests {
         assert!(JS.contains("track.mode = 'showing';"));
         assert!(JS.contains("if (!track.cues || track.cues.length === 0) continue;"));
         assert!(JS.contains("rebuilt.has(track)"));
-        assert!(JS.contains("setInterval(repaint, 500);"));
+        assert!(JS.contains("setInterval(watch, 500);"));
+        // The track is cleaned synchronously on addCue, not from the interval.
+        assert!(JS.contains("track.addCue = function (cue) {"));
+        assert!(JS.contains("if (!adopt(track, cue)) return;"));
+        assert!(JS.contains("track.__remuxHooked = true;"));
         // The stylesheet the patch re-asserts must carry the caption
         // background itself: the injected CSS can be superseded at cue-box
         // build time, so it cannot be the only copy.
