@@ -526,6 +526,42 @@ pub(crate) fn trim_served_cues(vtt: &str, served_end: f64) -> (String, f64) {
     (emit_cues(&header, &kept), end)
 }
 
+/// Keeps at most one cue visible at a time in one segment: an older cue ends
+/// where the next one starts, and a cue left empty is dropped.
+///
+/// Merging several upstream bodies into one video slot can interleave their
+/// screens (each body has its own timestamp map frame), and a client paints
+/// every active cue, so overlapping cues double up on screen.
+pub(crate) fn trim_overlapping_cues(vtt: &str) -> String {
+    let Some((header, cues)) = parse_cues(vtt) else {
+        return vtt.to_string();
+    };
+    let mut sorted = cues;
+    sorted.sort_by(|a, b| {
+        a.start
+            .total_cmp(&b.start)
+    });
+    let mut kept: Vec<RepaintCue> = Vec::with_capacity(sorted.len());
+    let mut changed = false;
+    for cue in sorted {
+        if let Some(last) = kept.last_mut()
+            && cue.start < last.end
+        {
+            last.end = cue.start;
+            changed = true;
+            // A sliver left behind by the next cue is a flicker, not text.
+            if last.end - last.start < 0.1 {
+                kept.pop();
+            }
+        }
+        kept.push(cue);
+    }
+    if !changed {
+        return vtt.to_string();
+    }
+    emit_cues(&header, &kept)
+}
+
 /// Applies the served-cursor rule to one rendition segment request.
 ///
 /// A segment that directly follows the last served one is trimmed against
@@ -2138,6 +2174,28 @@ mod tests {
         let elapsed = start.elapsed();
         println!("4000 cues -> {} bytes in {elapsed:?}", out.len());
         assert!(elapsed < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn overlapping_cues_in_one_segment_are_trimmed() {
+        let vtt = "WEBVTT\n\n\
+00:00:10.000 --> 00:00:13.000\nOLD SCREEN\n\n\
+00:00:11.000 --> 00:00:12.000\nNEW SCREEN\n\n\
+00:00:12.000 --> 00:00:14.000\nNEXT SCREEN\n";
+        let out = trim_overlapping_cues(vtt);
+        assert!(out.contains("00:00:10.000 --> 00:00:11.000\nOLD SCREEN"));
+        assert!(out.contains("00:00:11.000 --> 00:00:12.000\nNEW SCREEN"));
+        assert!(out.contains("00:00:12.000 --> 00:00:14.000\nNEXT SCREEN"));
+        // A cue completely covered by the next one disappears.
+        let covered = "WEBVTT\n\n\
+00:00:10.000 --> 00:00:10.100\nSHORT\n\n\
+00:00:10.050 --> 00:00:12.000\nLONG\n";
+        let out = trim_overlapping_cues(covered);
+        assert!(!out.contains("SHORT"), "{out}");
+        assert!(out.contains("LONG"));
+        // Already sequential: untouched.
+        let clean = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA\n\n00:00:02.000 --> 00:00:03.000\nB\n";
+        assert_eq!(trim_overlapping_cues(clean), clean);
     }
 
     #[test]

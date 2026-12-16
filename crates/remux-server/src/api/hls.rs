@@ -2268,8 +2268,10 @@ pub async fn subtitle_rendition_segment(
     };
     // One cue per settled screen: the upstream stream repaints a roll-up
     // caption every few frames, which clients either flicker through or
-    // drop half of.
-    let body = hls_master::coalesce_repaint_cues(&body);
+    // drop half of. Then one cue at a time: merged bodies can interleave
+    // their screens, and every client paints all active cues.
+    let body =
+        hls_master::trim_overlapping_cues(&hls_master::coalesce_repaint_cues(&body));
     // The aligned playlist is regenerated while the client plays, so the
     // same underlying caption can be served again in a later slot with
     // another anchor. A client following the playlist in order already has
@@ -3649,12 +3651,14 @@ pub async fn hls_subtitle_segment(
         window_start_ticks,
     )
     .await;
-    let body = crate::playback::hls_master::coalesce_repaint_cues(
-        &crate::api::subtitles::render_vtt_segment(
-            &cues,
-            window_start_ticks / 10_000,
-            window_end_ticks / 10_000,
-            offset,
+    let body = crate::playback::hls_master::trim_overlapping_cues(
+        &crate::playback::hls_master::coalesce_repaint_cues(
+            &crate::api::subtitles::render_vtt_segment(
+                &cues,
+                window_start_ticks / 10_000,
+                window_end_ticks / 10_000,
+                offset,
+            ),
         ),
     );
     Ok(Response::builder()
@@ -3753,12 +3757,14 @@ async fn upstream_hls_subtitle_segment(
             return Ok(not_found_response());
         }
     };
-    let body = crate::playback::hls_master::coalesce_repaint_cues(
-        &crate::api::subtitles::render_vtt_segment(
-            &cues,
-            window_start_ms,
-            window_end_ms,
-            offset,
+    let body = crate::playback::hls_master::trim_overlapping_cues(
+        &crate::playback::hls_master::coalesce_repaint_cues(
+            &crate::api::subtitles::render_vtt_segment(
+                &cues,
+                window_start_ms,
+                window_end_ms,
+                offset,
+            ),
         ),
     );
     Ok(Response::builder()
