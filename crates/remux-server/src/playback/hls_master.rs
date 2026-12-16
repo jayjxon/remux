@@ -446,6 +446,9 @@ pub(crate) fn coalesce_repaint_cues(vtt: &str) -> String {
     for cue in cues {
         if let Some(last) = merged.last_mut()
             && cue.start <= last.end + 0.05
+            // A long-standing screen keeps its text: the new paint gets its
+            // own cue instead of showing early.
+            && (last.end - last.start <= 1.5 || last.lines == cue.lines)
             && continues_screen(&last.lines, &cue.lines)
         {
             last.end = cue.end;
@@ -481,41 +484,23 @@ pub(crate) fn coalesce_repaint_cues(vtt: &str) -> String {
     out
 }
 
-/// Whether `next` is the same caption screen as `prev`, one paint later:
-/// identical text, `prev` grown into `next`, or the screen scrolled so the
-/// tail of `prev` opens `next`.
+/// Whether `next` is the same caption screen as `prev`, one paint later.
+///
+/// Only growth counts: the screen is still being typed, so `prev` is a prefix
+/// of `next`. A roll-up scroll is exactly the paint where that stops being
+/// true (the old second line moves to the first), and merging across it would
+/// collapse whole sentences into their final text and skip the dialog in
+/// between.
 fn continues_screen(prev: &[String], next: &[String]) -> bool {
-    let words = |lines: &[String]| -> Vec<String> {
+    let joined = |lines: &[String]| {
         lines
             .iter()
-            .flat_map(|line| {
-                line.split_whitespace()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+            .flat_map(|line| line.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
     };
-    let a = words(prev);
-    let b = words(next);
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    // A line being typed or erased: one text is a prefix of the other.
-    let (joined_a, joined_b) = (a.join(" "), b.join(" "));
-    if joined_a == joined_b
-        || joined_b.starts_with(&joined_a)
-        || joined_a.starts_with(&joined_b)
-    {
-        return true;
-    }
-    // Roll-up scroll: the last line of the old screen is the first line of
-    // the new one, so a run of words is shared between the two.
-    let max = a
-        .len()
-        .min(b.len());
-    (2..=max)
-        .rev()
-        .any(|k| a[a.len() - k..] == b[..k])
+    let (a, b) = (joined(prev), joined(next));
+    !a.is_empty() && b.starts_with(&a)
 }
 
 /// An HLS quoted-string value with its quote-breaking characters removed.
@@ -2012,14 +1997,48 @@ mod tests {
     }
 
     #[test]
-    fn scrolled_screen_continues_the_previous_one() {
+    fn a_scroll_starts_a_new_cue_instead_of_swallowing_the_dialog() {
         // Roll-up: line 2 of the old screen becomes line 1 of the new one.
         let prev = vec!["GOING ON. NOW.".to_string(), "MORIARTY, THE".to_string()];
         let next = vec!["MORIARTY, THE".to_string(), "PROSECUTOR WHO".to_string()];
-        assert!(continues_screen(&prev, &next));
+        assert!(!continues_screen(&prev, &next));
+        // Typing the same screen is a continuation.
+        let grown = vec![
+            "GOING ON. NOW.".to_string(),
+            "MORIARTY, THE PRO".to_string(),
+        ];
+        assert!(continues_screen(&prev, &grown));
         let unrelated =
             vec!["WEATHER TOMORROW".to_string(), "SUNNY AND WARM".to_string()];
         assert!(!continues_screen(&prev, &unrelated));
+    }
+
+    #[test]
+    fn whole_screens_survive_a_long_roll_up_run() {
+        // Two scrolls in a row: each screen must keep its own cue.
+        let vtt = "WEBVTT\n\n\
+00:00:01.000 --> 00:00:01.033\nONE TWO\n\n\
+00:00:01.033 --> 00:00:01.066\nONE TWO THREE\n\n\
+00:00:01.066 --> 00:00:01.099\nTWO THREE FOUR\n\n\
+00:00:01.099 --> 00:00:01.132\nTWO THREE FOUR FIVE\n\n\
+00:00:01.132 --> 00:00:01.165\nTHREE FOUR FIVE SIX\n";
+        let out = coalesce_repaint_cues(vtt);
+        let texts: Vec<&str> = out
+            .lines()
+            .filter(|line| {
+                !line.starts_with("00:")
+                    && !line.starts_with("WEBVTT")
+                    && !line.is_empty()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "ONE TWO THREE",
+                "TWO THREE FOUR FIVE",
+                "THREE FOUR FIVE SIX"
+            ]
+        );
     }
 
     /// Timing check for a large segment: run with
