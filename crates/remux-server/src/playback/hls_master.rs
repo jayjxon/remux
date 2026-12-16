@@ -564,11 +564,11 @@ pub(crate) fn trim_overlapping_cues(vtt: &str) -> String {
 
 /// Applies the served-cursor rule to one rendition segment request.
 ///
-/// A segment that directly follows the last served one is trimmed against
-/// the cursor (see [`trim_served_cues`]). Anything else - the first request,
-/// a retry of the same segment, a jump or a rewind - is served whole and
-/// moves the cursor to its own end, so a client that goes back in the live
-/// window still gets its captions.
+/// A segment ahead of the high-water mark is trimmed against the cursor (see
+/// [`trim_served_cues`]); the cursor only moves forward. A retry of the same
+/// segment, or anything behind the mark (a rewind in the live window, or a
+/// segment requested out of order), is served whole without moving it, so
+/// going back still shows captions.
 ///
 /// Returns the body and the cursor to store for the next request.
 pub(crate) fn trim_for_sequence(
@@ -585,11 +585,20 @@ pub(crate) fn trim_for_sequence(
                 .ok()?,
         ))
     });
-    let (body, end) = match cursor {
-        Some((last, end)) if sequence == last + 1 => trim_served_cues(vtt, end),
-        _ => trim_served_cues(vtt, 0.0),
-    };
-    (body, format!("{sequence}:{end}"))
+    let (_, end) = trim_served_cues(vtt, 0.0);
+    match cursor {
+        Some((last, served_end)) if sequence > last => {
+            let (body, end) = trim_served_cues(vtt, served_end);
+            (body, format!("{sequence}:{end}"))
+        }
+        Some((last, served_end)) if sequence < last => {
+            (vtt.to_string(), format!("{last}:{served_end}"))
+        }
+        Some((last, served_end)) => {
+            (vtt.to_string(), format!("{last}:{}", end.max(served_end)))
+        }
+        None => (trim_served_cues(vtt, 0.0).0, format!("{sequence}:{end}")),
+    }
 }
 
 /// Whether `next` is the same caption screen as `prev`, one paint later.
@@ -2234,9 +2243,16 @@ mod tests {
         // A retry of the same segment is served whole again.
         let (body, _) = trim_for_sequence(Some("8:11"), 8, vtt);
         assert!(body.contains("A"));
-        // So is a jump backwards in the live window.
-        let (body, _) = trim_for_sequence(Some("8:11"), 3, vtt);
+        // So is a jump backwards in the live window, and the high-water
+        // mark stays where it was.
+        let (body, cursor) = trim_for_sequence(Some("8:11"), 3, vtt);
         assert!(body.contains("A"));
+        assert_eq!(cursor, "8:11");
+        // An out-of-order forward request (hls.js fetches several at once)
+        // still trims against the mark.
+        let (body, cursor) = trim_for_sequence(Some("7:11"), 9, vtt);
+        assert!(!body.contains("A"));
+        assert_eq!(cursor, "9:11");
     }
 
     #[test]
