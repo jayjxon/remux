@@ -991,24 +991,90 @@ pub static JS: &str = r#"
   // track visible at a time: an older cue ends where the next one starts, and
   // a cue left empty is dropped. The captions track is not touched: hls.js's
   // own 608 renderer overlaps one cue per line on purpose.
+  // What a track has already shown, per track: hls.js remaps cue times per
+  // fragment, so a screen can be appended again with a newer timestamp and
+  // jump the captions backwards.
+  var shown = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+  function words(text) {
+    return text.split(/\s+/).filter(Boolean);
+  }
+
+  // The same screen one paint later: the text only grew.
+  function grows(prev, next) {
+    var a = words(prev).join(' ');
+    var b = words(next).join(' ');
+    return a.length > 0 && b.indexOf(a) === 0;
+  }
+
+  // The screen scrolled: the last line of `prev` opens `next`.
+  function scrolls(prev, next) {
+    var a = words(prev);
+    var b = words(next);
+    var max = Math.min(a.length, b.length);
+    for (var k = max; k >= 2; k--) {
+      var same = true;
+      for (var i = 0; i < k; i++) {
+        if (a[a.length - k + i] !== b[i]) { same = false; break; }
+      }
+      if (same) return true;
+    }
+    return false;
+  }
+
+  // `text` is part of a screen shown before (a remapped duplicate), not a
+  // continuation of the one on screen now.
+  function isOldText(history, current, text) {
+    for (var i = history.length - 1; i >= 0; i--) {
+      var seen = history[i];
+      if (!seen || seen === current) continue;
+      var a = words(seen).join(' ');
+      var b = words(text).join(' ');
+      if (a.indexOf(b) === 0 || b.indexOf(a) === 0) return true;
+    }
+    return false;
+  }
+
   function normalize(track, now) {
     var cues;
     try { cues = [].slice.call(track.cues); } catch (e) { return; }
     if (cues.length < 2) return;
     cues.sort(function (a, b) { return a.startTime - b.startTime; });
+    var history = shown ? (shown.get(track) || []) : [];
+    for (var h = 0; h < cues.length; h++) {
+      if (cues[h].startTime > now) break;
+      if (history[history.length - 1] !== cues[h].text) history.push(cues[h].text);
+    }
+    if (history.length > 60) history = history.slice(-60);
+    if (shown) shown.set(track, history);
     for (var i = 0; i < cues.length; i++) {
       var a = cues[i];
       if (a.endTime < now - 1) continue;
       for (var j = i + 1; j < cues.length; j++) {
         var b = cues[j];
-        if (b.startTime >= a.endTime) break;
         if (b.endTime <= b.startTime) continue;
-        if (b.startTime < a.endTime && b.endTime > a.startTime) {
-          try { a.endTime = b.startTime; } catch (e) {}
-          if (a.endTime <= a.startTime + 0.001) {
-            try { track.removeCue(a); } catch (e) {}
-            break;
+        if (b.startTime >= a.endTime) {
+          var gap = b.startTime - a.endTime;
+          // A short hole in a running sentence is a remapping artifact:
+          // bridge it. An identical screen after a longer hole is a
+          // duplicate: keep the first and swallow the second.
+          if (gap <= 2.5 && (grows(a.text, b.text) || scrolls(a.text, b.text))) {
+            try { a.endTime = b.startTime; } catch (e) {}
+          } else if (gap <= 5 && a.text === b.text) {
+            try { a.endTime = b.endTime; } catch (e) {}
+            try { track.removeCue(b); } catch (e) {}
+            continue;
           }
+          break;
+        }
+        if (isOldText(history, a.text, b.text)) {
+          try { track.removeCue(b); } catch (e) {}
+          continue;
+        }
+        try { a.endTime = b.startTime; } catch (e) {}
+        if (a.endTime <= a.startTime + 0.001) {
+          try { track.removeCue(a); } catch (e) {}
+          break;
         }
       }
     }
@@ -1123,7 +1189,17 @@ mod tests {
         ));
         assert!(JS.contains("a.endTime = b.startTime;"));
         assert!(JS.contains("track.removeCue(a);"));
-        assert!(JS.contains("if (b.startTime >= a.endTime) break;"));
+        // A remapped duplicate of a screen shown before is dropped, and a
+        // short hole inside a running sentence is bridged.
+        assert!(JS.contains("function isOldText(history, current, text)"));
+        assert!(JS.contains("if (isOldText(history, a.text, b.text)) {"));
+        assert!(JS.contains(
+            "if (gap <= 2.5 && (grows(a.text, b.text) || scrolls(a.text, b.text))) {"
+        ));
+        assert!(JS.contains("} else if (gap <= 5 && a.text === b.text) {"));
+        assert!(JS.contains(
+            "var shown = typeof WeakMap === 'function' ? new WeakMap() : null;"
+        ));
     }
 
     #[test]
