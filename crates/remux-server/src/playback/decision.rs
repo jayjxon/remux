@@ -282,6 +282,7 @@ pub(crate) fn build_transcode_decision(
         source,
         effective_sub_idx,
         cfg,
+        q.subtitle_method == Some(api::SubtitleDeliveryMethod::Hls),
         allow_subtitle_extraction,
     );
     let transcode_required = !reasons.is_empty()
@@ -839,14 +840,17 @@ fn subtitle_hls_method(
 /// itself a manifest. `subtitle_hls_method` already decides the client-side
 /// gates (Hls declared, text, not live, renditions enabled); this adds the
 /// one the playback decision needs: a progressive source has no manifest to
-/// inject the rendition into and keeps its direct-play sidecar delivery.
+/// inject the rendition into, so it keeps its direct-play sidecar delivery
+/// unless the client explicitly asked for Hls delivery (a client that merely
+/// declares the capability can still render a sidecar VTT itself).
 fn subtitle_hls_rendition(
     source: &api::MediaSourceInfo,
     effective_sub_idx: Option<i64>,
     cfg: &PlaybackConfig,
+    explicit_hls: bool,
     allow_subtitle_extraction: bool,
 ) -> Option<api::SubtitleDeliveryMethod> {
-    if !cfg.is_hls_source {
+    if !cfg.is_hls_source && !explicit_hls {
         return None;
     }
     subtitle_hls_method(
@@ -2326,6 +2330,132 @@ mod tests {
                 is_hls_source: true,
                 ..base_cfg(EncodingOptions::default())
             },
+        ));
+    }
+
+    #[test]
+    fn a_progressive_source_needs_an_explicit_hls_request_for_renditions() {
+        let profile = api::DeviceProfile {
+            subtitle_profiles: vec![api::SubtitleProfile {
+                format: Some("vtt".to_string()),
+                method: Some(api::SubtitleDeliveryMethod::Hls),
+            }],
+            transcoding_profiles: vec![remux_sdks::remux::TranscodingProfile {
+                container: Some(VideoContainer::Ts),
+                protocol: Some(TranscodingProtocol::Hls),
+                type_: Some(DlnaProfileType::Video),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let make_source = |container: VideoContainer| {
+            let mut source = make_video_source(container);
+            source
+                .media_streams
+                .push(api::MediaStream {
+                    codec: Some("subrip".to_string()),
+                    type_: api::MediaStreamType::Subtitle,
+                    is_text_subtitle_stream: true,
+                    index: 2,
+                    ..Default::default()
+                });
+            source
+        };
+        let session = db::auth::AuthSession {
+            device: db::auth::Device {
+                access_token: "tok"
+                    .to_string()
+                    .into(),
+                ..Default::default()
+            },
+            user: db::User::default(),
+        };
+        let decision = |source: &api::MediaSourceInfo,
+                        is_hls_source: bool,
+                        subtitle_method: Option<api::SubtitleDeliveryMethod>,
+                        sub_index: Option<i64>| {
+            let cfg = PlaybackConfig {
+                device_profile: Some(profile.clone()),
+                is_hls_source,
+                ..base_cfg(EncodingOptions::default())
+            };
+            let q = api::PlaybackInfoQuery {
+                subtitle_method,
+                ..Default::default()
+            };
+            build_transcode_decision(
+                source,
+                &api::TranscodeReasons::default(),
+                sub_index,
+                &q,
+                &session,
+                &cfg,
+                true,
+            )
+        };
+        let progressive = make_source(VideoContainer::Mp4);
+        // The client explicitly asks for Hls: remux so the manifest carries
+        // the rendition.
+        let TranscodeDecision::Transcode(outcome) = decision(
+            &progressive,
+            false,
+            Some(api::SubtitleDeliveryMethod::Hls),
+            Some(2),
+        ) else {
+            panic!("an explicit Hls request on a progressive source needs our master");
+        };
+        assert!(
+            outcome
+                .url
+                .contains("/master.m3u8"),
+            "{}",
+            outcome.url
+        );
+        assert!(
+            outcome
+                .url
+                .contains("SubtitleMethod=Hls"),
+            "{}",
+            outcome.url
+        );
+        assert!(
+            outcome
+                .url
+                .contains("SubtitleStreamIndex=2"),
+            "{}",
+            outcome.url
+        );
+        // Merely declaring the capability keeps direct play: a sidecar VTT is
+        // still renderable by the client itself.
+        assert!(
+            matches!(
+                decision(&progressive, false, None, Some(2)),
+                TranscodeDecision::DirectPlay
+            ),
+            "profile capability alone must not force a remux"
+        );
+        // "Off" is never a rendition request.
+        assert!(
+            matches!(
+                decision(
+                    &progressive,
+                    false,
+                    Some(api::SubtitleDeliveryMethod::Hls),
+                    Some(-1)
+                ),
+                TranscodeDecision::DirectPlay
+            ),
+            "off stays direct play"
+        );
+        // HLS sources keep the profile-driven trigger, and "off" there too.
+        let hls = make_source(VideoContainer::Other("hls".to_string()));
+        assert!(matches!(
+            decision(&hls, true, None, Some(2)),
+            TranscodeDecision::Transcode(_)
+        ));
+        assert!(matches!(
+            decision(&hls, true, None, Some(-1)),
+            TranscodeDecision::DirectPlay
         ));
     }
 

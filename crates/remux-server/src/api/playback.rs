@@ -138,6 +138,9 @@ pub async fn items_playbackinfo(
     q.allow_audio_stream_copy = query
         .allow_audio_stream_copy
         .or(q.allow_audio_stream_copy);
+    q.subtitle_method = query
+        .subtitle_method
+        .or(q.subtitle_method);
     q.device_profile = query
         .device_profile
         .or(q.device_profile);

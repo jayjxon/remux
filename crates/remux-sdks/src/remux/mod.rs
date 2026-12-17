@@ -2581,6 +2581,11 @@ pub struct PlaybackInfoQuery {
     pub allow_video_stream_copy: Option<bool>,
     pub allow_audio_stream_copy: Option<bool>,
     pub always_burn_in_subtitle_when_transcoding: Option<bool>,
+    /// A client that knows it needs subtitles inside the manifest (an
+    /// external renderer, say) asks for Hls delivery up front. Jellyfin has
+    /// no such field on its PlaybackInfo request; it is additive and ignored
+    /// when absent.
+    pub subtitle_method: Option<SubtitleDeliveryMethod>,
     pub device_profile: Option<DeviceProfile>,
 }
 
