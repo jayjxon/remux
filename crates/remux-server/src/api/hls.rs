@@ -5771,6 +5771,159 @@ mod tests {
             .await;
     }
 
+    /// A rendition proxied from an upstream that needs the source's request
+    /// headers: an external renderer fetches only our capability URLs, so the
+    /// headers must come from the stored source, never from the receiver's
+    /// request.
+    #[tokio::test]
+    async fn upstream_subtitle_renditions_forward_the_sources_request_headers() {
+        use axum::{Router, routing::get};
+        use http::{HeaderMap, StatusCode};
+
+        use remux_sdks::remux::{MediaStream, MediaStreamType, SubtitleDeliveryMethod};
+
+        let (server, guard, _token) =
+            crate::integration_test::authenticated_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        fn allowed(headers: &HeaderMap) -> bool {
+            headers
+                .get("x-origin")
+                .and_then(|value| {
+                    value
+                        .to_str()
+                        .ok()
+                })
+                == Some("allowed")
+        }
+        tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/master.m3u8",
+                    get(|| async {
+                        "#EXTM3U\n\
+                         #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",URI=\"subs.m3u8\"\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=1000,SUBTITLES=\"subs\"\n\
+                         video.m3u8\n"
+                    }),
+                )
+                .route(
+                    "/subs.m3u8",
+                    get(|headers: HeaderMap| async move {
+                        if allowed(&headers) {
+                            (
+                                StatusCode::OK,
+                                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+                                 #EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.000,\nseg0.vtt\n\
+                                 #EXT-X-ENDLIST\n",
+                            )
+                        } else {
+                            (StatusCode::FORBIDDEN, "")
+                        }
+                    }),
+                )
+                .route(
+                    "/seg0.vtt",
+                    get(|headers: HeaderMap| async move {
+                        if allowed(&headers) {
+                            (
+                                StatusCode::OK,
+                                "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n",
+                            )
+                        } else {
+                            (StatusCode::FORBIDDEN, "")
+                        }
+                    }),
+                );
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let mut media = crate::integration_test::insert_test_source(&guard.0).await;
+        media.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::Http {
+                url: format!("http://{addr}/master.m3u8"),
+                request_headers: std::collections::HashMap::from([(
+                    "X-Origin".to_string(),
+                    "allowed".to_string(),
+                )]),
+                response_headers: Default::default(),
+            },
+            ..Default::default()
+        });
+        media
+            .probe_data
+            .as_mut()
+            .unwrap()
+            .media_streams
+            .push(MediaStream {
+                type_: MediaStreamType::Subtitle,
+                index: 2,
+                codec: Some("vtt".to_string()),
+                language: Some("en".to_string()),
+                title: Some("English".to_string()),
+                is_external: true,
+                delivery_method: Some(SubtitleDeliveryMethod::Hls),
+                ..Default::default()
+            });
+        media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+        // The rendition routes resolve the session for the source identity;
+        // no ffmpeg run is needed for upstream renditions.
+        let dir = tempfile::tempdir().unwrap();
+        let transcode = transcode_for_test(dir.path(), None);
+        transcode
+            .write()
+            .await
+            .media_source_id = media.id;
+        guard
+            .0
+            .sessions
+            .attach_transcode("headers-session", "device", transcode)
+            .await;
+
+        // No authorization header: PlaySessionId is the capability.
+        let response = server
+            .get(&format!(
+                "/videos/{}/subs/upstream/2/subtitles.m3u8?PlaySessionId=headers-session",
+                media.id
+            ))
+            .await;
+        response.assert_status_ok();
+        let playlist = response.text();
+        assert!(playlist.contains("segment/0.vtt"), "{playlist}");
+
+        let response = server
+            .get(&format!(
+                "/videos/{}/subs/upstream/2/segment/0.vtt?PlaySessionId=headers-session&Sub=0",
+                media.id
+            ))
+            .await;
+        response.assert_status_ok();
+        assert!(
+            response
+                .text()
+                .contains("hello"),
+            "the upstream segment must be fetched with the source's headers"
+        );
+
+        guard
+            .0
+            .sessions
+            .stop_all()
+            .await;
+    }
+
     /// An episode whose metadata runtime ran past its file listed segments
     /// ffmpeg never wrote, and playback stalled short of the end. A probe far
     /// off the runtime (RemuxDB's record of another file) must not cut it short.

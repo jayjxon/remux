@@ -612,6 +612,11 @@ async fn items_playbackinfo_inner(
     let subtitle_mode = encoding_cfg
         .subtitle_mode
         .unwrap_or_default();
+    let is_hls_source = media
+        .stream_info
+        .as_ref()
+        .is_some_and(|si| plays_hls(&media, si))
+        || media.probes_as_hls();
     let cfg = PlaybackConfig {
         encoding_cfg,
         device_profile: device_profile.clone(),
@@ -620,6 +625,7 @@ async fn items_playbackinfo_inner(
         item_id: id,
         subtitle_mode,
         is_live,
+        is_hls_source,
     };
 
     let playback_permissions =
@@ -2595,6 +2601,28 @@ fn progressive_output_dimensions(
     (Some(out_w), Some(out_h))
 }
 
+/// Whether `media` is played from an HLS manifest: the probe found a
+/// playlist, the stream is a passthrough playlist, or its URL names one.
+/// Shared by the DirectPlay master rewrite and the playback decision that
+/// routes a selected subtitle rendition through our own master.
+fn plays_hls(media: &db::Media, stream_info: &crate::stream::StreamInfo) -> bool {
+    stream_info
+        .passthrough_hls_url()
+        .is_some()
+        || media.probes_as_hls()
+        || stream_info
+            .descriptor
+            .as_http_url()
+            .is_some_and(|url| {
+                url::Url::parse(url).is_ok_and(|parsed| {
+                    parsed
+                        .path()
+                        .to_ascii_lowercase()
+                        .ends_with(".m3u8")
+                })
+            })
+}
+
 /// Serve a DirectPlay HLS master through remux with subtitle renditions
 /// injected. The upstream master is fetched without the client's `Range`,
 /// every URI is absolutized against the final upstream URL (variants and
@@ -2621,21 +2649,7 @@ async fn serve_rendition_master(
     {
         return None;
     }
-    let is_hls = si
-        .passthrough_hls_url()
-        .is_some()
-        || media.probes_as_hls()
-        || descriptor
-            .as_http_url()
-            .is_some_and(|url| {
-                url::Url::parse(url).is_ok_and(|parsed| {
-                    parsed
-                        .path()
-                        .to_ascii_lowercase()
-                        .ends_with(".m3u8")
-                })
-            });
-    if !is_hls {
+    if !plays_hls(media, si) {
         return None;
     }
     let psid = playback_id?;

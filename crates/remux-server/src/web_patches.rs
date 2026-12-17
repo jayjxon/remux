@@ -743,6 +743,7 @@ pub static JS: &str = r#"
 // Mirror that mode too, so it works without opening the menu first.
 (function () {
   var wanted = null; // null: untouched, -1: off, >= 0: MediaStream index
+  var wantedLabel = null; // the menu entry's label, for native tracks
   var subtitleMode = null; // the user's SubtitleMode, once its user is loaded
   var modeAttempts = 0;
 
@@ -880,11 +881,86 @@ pub static JS: &str = r#"
     return -1;
   }
 
+  // Native HLS (Safari, no hls.js) exposes a master's EXT-X-MEDIA subtitle
+  // renditions as the <video> element's text tracks. jellyfin-web has no
+  // handler for SubtitleDeliveryMethod.Hls on that path either, so the
+  // chosen stream is mirrored onto the matching track by hand: by the menu
+  // entry's label first, then by position when the track list is
+  // unambiguous. This is renderer-agnostic: it applies whenever the
+  // browser plays the master natively, AirPlay or not.
+  function nativeSubtitleTracks(video) {
+    var tracks = video && video.textTracks;
+    var out = [];
+    if (!tracks) return out;
+    for (var i = 0; i < tracks.length; i++) {
+      var kind = tracks[i].kind;
+      if (kind === 'subtitles' || kind === 'captions') out.push(tracks[i]);
+    }
+    return out;
+  }
+
+  function normalizeLabel(text) {
+    return String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  }
+
+  function matchNativeTrack(video, label) {
+    var tracks = nativeSubtitleTracks(video);
+    var want = normalizeLabel(label);
+    if (want) {
+      for (var i = 0; i < tracks.length; i++) {
+        if (normalizeLabel(tracks[i].label) === want) return tracks[i];
+      }
+      for (var j = 0; j < tracks.length; j++) {
+        var have = normalizeLabel(tracks[j].label);
+        if (have && (have.indexOf(want) >= 0 || want.indexOf(have) >= 0)) return tracks[j];
+      }
+    }
+    return tracks.length === 1 ? tracks[0] : null;
+  }
+
+  function showNativeTrack(video, chosen) {
+    var tracks = nativeSubtitleTracks(video);
+    for (var i = 0; i < tracks.length; i++) {
+      var mode = tracks[i] === chosen ? 'showing' : 'disabled';
+      if (tracks[i].mode !== mode) tracks[i].mode = mode;
+    }
+  }
+
+  function syncNative(video) {
+    var tracks = nativeSubtitleTracks(video);
+    if (!tracks.length) return;
+    try {
+      if (wanted === null) {
+        loadSubtitleMode();
+        if (subtitleMode === 'None') {
+          showNativeTrack(video, null);
+          return;
+        }
+        // The player picks the master's DEFAULT rendition itself; only
+        // step in when it selected none and the mode asks for subtitles.
+        for (var i = 0; i < tracks.length; i++) {
+          if (tracks[i].mode === 'showing') return;
+        }
+        if (subtitleMode !== null) showNativeTrack(video, tracks[0]);
+        return;
+      }
+      if (wanted < 0) {
+        showNativeTrack(video, null);
+        return;
+      }
+      var chosen = matchNativeTrack(video, wantedLabel);
+      if (chosen) showNativeTrack(video, chosen);
+    } catch (e) {}
+  }
+
   function sync() {
     var videos = document.querySelectorAll('video');
     for (var v = 0; v < videos.length; v++) {
       var hls = hlsInstance(videos[v]);
-      if (!hls) continue;
+      if (!hls) {
+        syncNative(videos[v]);
+        continue;
+      }
       try {
         if (wanted === null) {
           // No choice yet: follow the user's subtitle mode for this player, so
@@ -925,6 +1001,7 @@ pub static JS: &str = r#"
     if (isNaN(id)) return;
     if (id < 0) {
       wanted = -1;
+      wantedLabel = null;
     } else {
       var found = false;
       var videos = document.querySelectorAll('video');
@@ -933,6 +1010,18 @@ pub static JS: &str = r#"
         if (hls && hlsTrackIndex(hls, id) >= 0) {
           wanted = id;
           found = true;
+        }
+      }
+      if (!found) {
+        // Native HLS (Safari): there is no hls.js track list to verify the
+        // choice against, so accept it for any player with subtitle tracks
+        // and let syncNative match it by the menu entry's label.
+        for (var n = 0; n < videos.length && !found; n++) {
+          if (nativeSubtitleTracks(videos[n]).length) {
+            wanted = id;
+            wantedLabel = item.textContent;
+            found = true;
+          }
         }
       }
       if (!found) return;
@@ -1208,6 +1297,25 @@ mod tests {
         // The subtitle sheet is recognised by its Off entry, not its
         // (translated) title.
         assert!(JS.contains(".actionSheetMenuItem[data-id=\"-1\"]"));
+    }
+
+    /// Native HLS (Safari) exposes the master's renditions as the element's
+    /// text tracks, with no hls.js object to switch: the same menu choice has
+    /// to reach the matching native track.
+    #[test]
+    fn native_hls_subtitle_selection_reaches_the_text_track() {
+        assert!(JS.contains("function nativeSubtitleTracks(video)"));
+        assert!(JS.contains("function matchNativeTrack(video, label)"));
+        assert!(JS.contains("function showNativeTrack(video, chosen)"));
+        assert!(JS.contains("function syncNative(video)"));
+        assert!(JS.contains("if (!hls) {"));
+        assert!(JS.contains("syncNative(videos[v]);"));
+        // The menu entry's label is what a native track can be matched on.
+        assert!(JS.contains("wantedLabel = item.textContent;"));
+        assert!(JS.contains("wantedLabel = null;"));
+        assert!(JS.contains("tracks[i].mode = mode;"));
+        // The hls.js path is untouched.
+        assert!(JS.contains("hls.subtitleTrack = autoTrack;"));
     }
 
     /// jellyfin-web 12.4 keeps hls.js on the player plugin instance, not the

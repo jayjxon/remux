@@ -231,6 +231,10 @@ pub(crate) struct PlaybackConfig {
     pub item_id: Uuid,
     pub subtitle_mode: EmbeddedSubtitleHandling,
     pub is_live: bool,
+    /// The source is an HLS manifest the client would otherwise play itself.
+    /// Only then is there a manifest to carry a subtitle rendition; a
+    /// progressive source keeps its direct-play sidecar delivery.
+    pub is_hls_source: bool,
 }
 
 pub(crate) struct TranscodeOutcome {
@@ -267,7 +271,21 @@ pub(crate) fn build_transcode_decision(
     cfg: &PlaybackConfig,
     allow_subtitle_extraction: bool,
 ) -> TranscodeDecision {
+    // A selected text subtitle this client can render as an HLS rendition
+    // needs a manifest we serve: the upstream one carries no
+    // EXT-X-MEDIA:TYPE=SUBTITLES entries, and an external renderer (AirPlay)
+    // only ever sees the media stream, never a page overlay. So start an HLS
+    // remux (video/audio copy) instead of direct-playing, even when the A/V
+    // alone would direct-play. Clients that do not declare Hls, image
+    // subtitles and live streams are untouched (see `subtitle_hls_method`).
+    let subtitle_hls = subtitle_hls_rendition(
+        source,
+        effective_sub_idx,
+        cfg,
+        allow_subtitle_extraction,
+    );
     let transcode_required = !reasons.is_empty()
+        || subtitle_hls.is_some()
         || !q
             .enable_direct_play
             .unwrap_or(true)
@@ -583,6 +601,7 @@ fn build_video_transcode(
         reasons.contains(&api::TranscodeReason::ContainerNotSupported(String::new()));
     if video_codec.is_copy()
         && audio_codec.is_copy()
+        && subtitle_method.is_none()
         && !needs_hevc_retag
         && !needs_stream_filter
         && !container_not_playable
@@ -775,7 +794,8 @@ fn subtitle_hls_method(
     if !renditions_enabled || is_live {
         return None;
     }
-    let idx = effective_sub_idx?;
+    // -1 is the client's "off": no rendition, and no session to force.
+    let idx = effective_sub_idx.filter(|&index| index >= 0)?;
     if let Some(stream) = source
         .media_streams
         .iter()
@@ -813,6 +833,32 @@ fn subtitle_hls_method(
         Some(api::SubtitleDeliveryMethod::Hls),
     )
     .then_some(api::SubtitleDeliveryMethod::Hls)
+}
+
+/// The selected text subtitle as an HLS rendition, when the played source is
+/// itself a manifest. `subtitle_hls_method` already decides the client-side
+/// gates (Hls declared, text, not live, renditions enabled); this adds the
+/// one the playback decision needs: a progressive source has no manifest to
+/// inject the rendition into and keeps its direct-play sidecar delivery.
+fn subtitle_hls_rendition(
+    source: &api::MediaSourceInfo,
+    effective_sub_idx: Option<i64>,
+    cfg: &PlaybackConfig,
+    allow_subtitle_extraction: bool,
+) -> Option<api::SubtitleDeliveryMethod> {
+    if !cfg.is_hls_source {
+        return None;
+    }
+    subtitle_hls_method(
+        source,
+        effective_sub_idx,
+        &cfg.device_profile,
+        cfg.encoding_cfg
+            .enable_hls_subtitle_renditions
+            .unwrap_or(true),
+        cfg.is_live,
+        allow_subtitle_extraction,
+    )
 }
 
 fn path_looks_like_image_subtitle(path: &str) -> bool {
@@ -1031,6 +1077,7 @@ mod tests {
             item_id: Uuid::new_v4(),
             subtitle_mode: EmbeddedSubtitleHandling::default(),
             is_live: false,
+            is_hls_source: false,
         };
         // Direct play off is what forces the decision down a transcode branch.
         let q = api::PlaybackInfoQuery {
@@ -1140,6 +1187,7 @@ mod tests {
             item_id: Uuid::new_v4(),
             subtitle_mode: EmbeddedSubtitleHandling::default(),
             is_live: false,
+            is_hls_source: false,
         }
     }
 
@@ -2118,6 +2166,11 @@ mod tests {
             subtitle_hls_method(&source, Some(99), &profile, true, false, true),
             Some(api::SubtitleDeliveryMethod::Hls)
         );
+        // -1 is "off", not an unknown track: no rendition.
+        assert_eq!(
+            subtitle_hls_method(&source, Some(-1), &profile, true, false, true),
+            None
+        );
         // External image sidecar mislabelled webvtt by codec: the path
         // guard keeps it out even though the found-branch sees text.
         source
@@ -2135,6 +2188,145 @@ mod tests {
             subtitle_hls_method(&source, Some(2), &profile, true, false, true),
             None
         );
+    }
+
+    #[test]
+    fn a_selected_text_subtitle_renders_through_our_hls_master_instead_of_direct_play()
+    {
+        let profile = api::DeviceProfile {
+            subtitle_profiles: vec![api::SubtitleProfile {
+                format: Some("vtt".to_string()),
+                method: Some(api::SubtitleDeliveryMethod::Hls),
+            }],
+            transcoding_profiles: vec![remux_sdks::remux::TranscodingProfile {
+                container: Some(VideoContainer::Ts),
+                protocol: Some(TranscodingProtocol::Hls),
+                type_: Some(DlnaProfileType::Video),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut source = make_video_source(VideoContainer::Other("hls".to_string()));
+        source
+            .media_streams
+            .push(api::MediaStream {
+                codec: Some("subrip".to_string()),
+                type_: api::MediaStreamType::Subtitle,
+                is_text_subtitle_stream: true,
+                index: 2,
+                ..Default::default()
+            });
+        source
+            .media_streams
+            .push(api::MediaStream {
+                codec: Some("hdmv_pgs_subtitle".to_string()),
+                type_: api::MediaStreamType::Subtitle,
+                index: 3,
+                ..Default::default()
+            });
+        let session = db::auth::AuthSession {
+            device: db::auth::Device {
+                access_token: "tok"
+                    .to_string()
+                    .into(),
+                ..Default::default()
+            },
+            user: db::User::default(),
+        };
+        let decision = |profile: Option<api::DeviceProfile>,
+                        sub_index: Option<i64>,
+                        cfg: PlaybackConfig| {
+            let cfg = PlaybackConfig {
+                device_profile: profile,
+                ..cfg
+            };
+            build_transcode_decision(
+                &source,
+                &api::TranscodeReasons::default(),
+                sub_index,
+                &api::PlaybackInfoQuery::default(),
+                &session,
+                &cfg,
+                true,
+            )
+        };
+        let hls_cfg = PlaybackConfig {
+            is_hls_source: true,
+            ..base_cfg(EncodingOptions::default())
+        };
+        // A text subtitle the client can render as a rendition: our master,
+        // with the track named, instead of direct play.
+        let TranscodeDecision::Transcode(outcome) =
+            decision(Some(profile.clone()), Some(2), hls_cfg)
+        else {
+            panic!("a selected text subtitle on an HLS source needs our master");
+        };
+        assert!(
+            outcome
+                .url
+                .contains("/master.m3u8"),
+            "{}",
+            outcome.url
+        );
+        assert!(
+            outcome
+                .url
+                .contains("SubtitleMethod=Hls"),
+            "{}",
+            outcome.url
+        );
+        assert!(
+            outcome
+                .url
+                .contains("SubtitleStreamIndex=2"),
+            "{}",
+            outcome.url
+        );
+
+        // The matrix: each gate falls back to direct play.
+        let direct = |decision: TranscodeDecision| {
+            assert!(
+                matches!(decision, TranscodeDecision::DirectPlay),
+                "expected direct play"
+            );
+        };
+        // Not an HLS source: no manifest to carry the rendition.
+        direct(decision(
+            Some(profile.clone()),
+            Some(2),
+            PlaybackConfig {
+                is_hls_source: false,
+                ..base_cfg(EncodingOptions::default())
+            },
+        ));
+        // An image subtitle has no rendition.
+        direct(decision(
+            Some(profile.clone()),
+            Some(3),
+            PlaybackConfig {
+                is_hls_source: true,
+                ..base_cfg(EncodingOptions::default())
+            },
+        ));
+        // Live renditions stay excluded.
+        direct(decision(
+            Some(profile.clone()),
+            Some(2),
+            PlaybackConfig {
+                is_hls_source: true,
+                is_live: true,
+                ..base_cfg(EncodingOptions::default())
+            },
+        ));
+        // The client does not declare Hls.
+        direct(decision(
+            None,
+            Some(2),
+            PlaybackConfig {
+                is_hls_source: true,
+                ..base_cfg(EncodingOptions::default())
+            },
+        ));
     }
 
     #[test]
