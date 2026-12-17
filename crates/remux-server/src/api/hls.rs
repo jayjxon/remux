@@ -2097,6 +2097,9 @@ async fn upstream_subtitle_playlist_proxy(
             crate::playback::hls_master::align_subtitle_playlist(
                 &playlist.0,
                 first_map,
+                crate::playback::hls_master::subtitle_map_offset(
+                    source.segment_container,
+                ),
                 timeline.as_slice(),
                 |video, subtitles| match subtitles {
                     Some(subtitles) => format!(
@@ -2259,7 +2262,11 @@ pub async fn subtitle_rendition_segment(
                 // map of a single body without moving its LOCAL would shift
                 // every cue by (slot anchor - body map) - several seconds
                 // when the body does not start at the slot start.
-                hls_master::merge_anchored_segments(&bodies, pts as u64)
+                hls_master::merge_anchored_segments(
+                    &bodies,
+                    pts as u64,
+                    hls_master::subtitle_map_offset(source.segment_container),
+                )
             }
             _ => hls_master::rewrite_timestamp_map(
                 bodies
@@ -3791,7 +3798,12 @@ async fn upstream_hls_subtitle_segment(
 /// ffmpeg run there is no segment to probe, so this stays approximate for
 /// TS upstreams.
 fn upstream_timestamp_map_offset(window_start_ticks: i64, fmp4: bool) -> i64 {
-    window_start_ticks * 9 / 1000 + if fmp4 { 0 } else { 133_200 }
+    window_start_ticks * 9 / 1000
+        + if fmp4 {
+            0
+        } else {
+            crate::playback::hls_master::MPEGTS_MUX_DELAY_TICKS
+        }
 }
 
 /// Fetch and parse the first variant playlist of an upstream live master.
@@ -4078,7 +4090,12 @@ async fn rendition_timestamp_map_offset(
 ) -> i64 {
     let seglen_ms = i64::from(segment_length) * 1_000;
     let window_start_ms = window_start_ticks / 10_000;
-    let fallback = window_start_ticks * 9 / 1000 + if use_fmp4 { 0 } else { 133_200 };
+    let fallback = window_start_ticks * 9 / 1000
+        + if use_fmp4 {
+            0
+        } else {
+            crate::playback::hls_master::MPEGTS_MUX_DELAY_TICKS
+        };
     if segment_length == 0 {
         return fallback;
     }
@@ -4919,6 +4936,24 @@ mod tests {
         assert_eq!(super::first_packet_pts("  12.5, \n"), Some(12.5));
         assert_eq!(super::first_packet_pts(""), None);
         assert_eq!(super::first_packet_pts("N/A,\n"), None);
+    }
+
+    /// The upstream rendition anchor is the window start on the video
+    /// timeline: TS output adds the mux delay, fMP4 is rebased to zero.
+    #[test]
+    fn upstream_timestamp_map_offset_follows_the_container() {
+        use crate::playback::hls_master::MPEGTS_MUX_DELAY_TICKS;
+        // 10 s, in the 100 ns ticks the window bounds use.
+        let window_start = 10 * 10_000_000i64;
+        let window_ticks = window_start * 9 / 1000;
+        assert_eq!(
+            super::upstream_timestamp_map_offset(window_start, false),
+            window_ticks + MPEGTS_MUX_DELAY_TICKS
+        );
+        assert_eq!(
+            super::upstream_timestamp_map_offset(window_start, true),
+            window_ticks
+        );
     }
 
     /// A cached timeline must grow with the playlist: returning the

@@ -760,6 +760,22 @@ pub(crate) fn rewrite_subtitle_playlist_window(
     out
 }
 
+/// The MPEG-TS mux delay ffmpeg adds to the video PTS of TS segments:
+/// measured ~1.48 s, i.e. 133200 ticks at 90 kHz. fMP4 segments are
+/// rebased to zero (`-start_at_zero`) and carry no delay.
+pub(crate) const MPEGTS_MUX_DELAY_TICKS: i64 = 133_200;
+
+/// How many ticks the video PTS Remux serves is ahead of the source
+/// timeline an upstream subtitle `X-TIMESTAMP-MAP` is written on. TS output
+/// adds the mux delay; fMP4 output is rebased, so no constant applies and
+/// zero keeps the previous behaviour.
+pub(crate) fn subtitle_map_offset(container: super::session::SegmentContainer) -> i64 {
+    match container {
+        super::session::SegmentContainer::Ts => MPEGTS_MUX_DELAY_TICKS,
+        super::session::SegmentContainer::Fmp4 => 0,
+    }
+}
+
 /// One segment of the video playlist as served, for aligning a subtitle
 /// rendition to it.
 #[derive(Debug, Clone, PartialEq)]
@@ -775,7 +791,9 @@ pub(crate) struct VideoTimelineEntry {
 ///
 /// `first_subtitle_map` is the MPEGTS anchor of the playlist's first segment;
 /// later segments advance by their EXTINF duration (a subtitle playlist is
-/// contiguous in the caption timeline). Each subtitle segment is placed on
+/// contiguous in the caption timeline). `subtitle_map_offset` converts those
+/// source-timeline ticks to the video timeline being served (the TS mux
+/// delay, see [`subtitle_map_offset`]). Each subtitle segment is placed on
 /// the video segment whose PTS range contains its anchor — several can
 /// land on one video segment when subtitle segments are shorter than
 /// video ones, and the segment route merges those — then the served
@@ -791,6 +809,7 @@ pub(crate) struct VideoTimelineEntry {
 pub(crate) fn align_subtitle_playlist(
     subtitle_playlist: &str,
     first_subtitle_map: Option<u64>,
+    subtitle_map_offset: i64,
     video: &[VideoTimelineEntry],
     segment_uri: impl Fn(u64, Option<&[u64]>) -> String,
 ) -> Option<String> {
@@ -800,7 +819,9 @@ pub(crate) fn align_subtitle_playlist(
         return None;
     }
     let mut maps = Vec::with_capacity(segments.len());
-    let mut map = i64::try_from(first_map).ok()?;
+    let mut map = i64::try_from(first_map)
+        .ok()?
+        .saturating_add(subtitle_map_offset);
     for segment in &segments {
         maps.push(map);
         map = map.saturating_add((segment.duration * 90_000.0) as i64);
@@ -988,9 +1009,16 @@ pub(crate) fn rewrite_timestamp_map(
 /// when they are shorter than the video segments; serving only one per
 /// slot would drop the others' cues entirely. Each cue's presentation
 /// time is preserved by converting from its own body's map frame
-/// (`(cue - LOCAL) + (MPEGTS - anchor)`) into the merged frame. Cue
-/// settings and text lines pass through verbatim.
-pub(crate) fn merge_anchored_segments(bodies: &[String], anchor_mpegts: u64) -> String {
+/// (`(cue - LOCAL) + (MPEGTS - anchor)`) into the merged frame.
+/// `subtitle_map_offset` converts a body's source-timeline map to the video
+/// timeline the slot anchor comes from (the TS mux delay, see
+/// [`subtitle_map_offset`]). Cue settings and text lines pass through
+/// verbatim.
+pub(crate) fn merge_anchored_segments(
+    bodies: &[String],
+    anchor_mpegts: u64,
+    subtitle_map_offset: i64,
+) -> String {
     let mut local0_str = "00:00:00.000".to_string();
     let mut local0_sec = 0.0;
     let mut cues: Vec<(f64, f64, Vec<String>, String, Vec<String>)> = Vec::new();
@@ -1016,8 +1044,14 @@ pub(crate) fn merge_anchored_segments(bodies: &[String], anchor_mpegts: u64) -> 
             }
             local0_sec = local_i;
         }
-        let shift = (mpegts_i.unwrap_or(anchor_mpegts) as f64 - anchor_mpegts as f64)
-            / 90_000.0;
+        let shift = match mpegts_i {
+            Some(mpegts) => {
+                ((mpegts as i64).saturating_add(subtitle_map_offset) as f64
+                    - anchor_mpegts as f64)
+                    / 90_000.0
+            }
+            None => 0.0,
+        };
         let mut pending: Vec<String> = Vec::new();
         let mut lines = body
             .lines()
@@ -1774,6 +1808,7 @@ mod tests {
         let out = align_subtitle_playlist(
             subs,
             Some(9_500_000),
+            0,
             &video,
             |video, subtitles| {
                 format!(
@@ -1833,6 +1868,7 @@ mod tests {
         let out = align_subtitle_playlist(
             subs,
             Some(40_900_000),
+            0,
             &video,
             |video, subtitles| {
                 format!(
@@ -1850,7 +1886,7 @@ mod tests {
         assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:101"), "{out}");
         assert!(out.contains("101:0"), "{out}");
         assert!(
-            merge_anchored_segments(&["WEBVTT\n".to_string()], 40_540_000)
+            merge_anchored_segments(&["WEBVTT\n".to_string()], 40_540_000, 0)
                 .contains("MPEGTS:40540000")
         );
     }
@@ -1875,7 +1911,41 @@ mod tests {
         ];
         let subs = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n\
             #EXTINF:4.000,\na.vtt\n#EXTINF:4.000,\nb.vtt\n#EXTINF:4.000,\nc.vtt\n";
-        let out = align_subtitle_playlist(subs, Some(0), &video, |video, subtitles| {
+        let out =
+            align_subtitle_playlist(subs, Some(0), 0, &video, |video, subtitles| {
+                format!(
+                    "segment/{video}.vtt?sub={}",
+                    subtitles.map_or_else(
+                        || "none".to_string(),
+                        |subs| subs
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                )
+            })
+            .unwrap();
+        assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:0"), "{out}");
+        assert!(out.contains("segment/0.vtt?sub=0,1"), "{out}");
+        assert!(out.contains("segment/1.vtt?sub=2"), "{out}");
+    }
+
+    /// The video Remux serves carries the MPEG-TS mux delay on top of the
+    /// source PTS, while an upstream subtitle map is on the source timeline:
+    /// a caption at source 7 s belongs to the video slot covering [6, 12).
+    /// Comparing it without the delay puts it a whole slot early.
+    #[test]
+    fn a_source_timeline_map_is_assigned_to_the_delayed_video_slot() {
+        let video: Vec<VideoTimelineEntry> = (0..3)
+            .map(|position| VideoTimelineEntry {
+                sequence: position,
+                duration: 6.0,
+                pts: MPEGTS_MUX_DELAY_TICKS + position as i64 * 540_000,
+            })
+            .collect();
+        let subs = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.000,\na.vtt\n";
+        let uri = |video: u64, subtitles: Option<&[u64]>| {
             format!(
                 "segment/{video}.vtt?sub={}",
                 subtitles.map_or_else(
@@ -1887,11 +1957,65 @@ mod tests {
                         .join(",")
                 )
             )
-        })
+        };
+        let source_map = 7 * 90_000;
+        let aligned = align_subtitle_playlist(
+            subs,
+            Some(source_map as u64),
+            MPEGTS_MUX_DELAY_TICKS,
+            &video,
+            uri,
+        )
         .unwrap();
-        assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:0"), "{out}");
-        assert!(out.contains("segment/0.vtt?sub=0,1"), "{out}");
-        assert!(out.contains("segment/1.vtt?sub=2"), "{out}");
+        assert!(aligned.contains("segment/1.vtt?sub=0"), "{aligned}");
+        let undelayed =
+            align_subtitle_playlist(subs, Some(source_map as u64), 0, &video, uri)
+                .unwrap();
+        assert!(undelayed.contains("segment/0.vtt?sub=0"), "{undelayed}");
+    }
+
+    /// A caption body is written on the source timeline while the slot anchor
+    /// is the (delayed) video PTS: the served cue must land at source cue +
+    /// delay, where the video frame it belongs to is.
+    #[test]
+    fn merged_cues_land_on_the_delayed_video_timeline() {
+        // Body map at source 10 s, cue 1 s in: the cue is at source 11 s.
+        let body = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n\
+            00:00:01.000 --> 00:00:02.000\nHELLO\n";
+        // The slot's video segment starts at source 8 s, served with the delay.
+        let anchor = 8 * 90_000 + MPEGTS_MUX_DELAY_TICKS;
+        let cue_start = |vtt: &str| {
+            vtt.lines()
+                .find_map(|line| {
+                    let (start, _) = line.split_once(" --> ")?;
+                    parse_vtt_time(start)
+                })
+                .unwrap()
+        };
+        let placed = |vtt: &str| anchor as f64 / 90_000.0 + cue_start(vtt);
+        let delay_secs = MPEGTS_MUX_DELAY_TICKS as f64 / 90_000.0;
+        let aligned = merge_anchored_segments(
+            &[body.to_string()],
+            anchor as u64,
+            MPEGTS_MUX_DELAY_TICKS,
+        );
+        // The served anchor is the actual video PTS, not a source-timeline one.
+        assert!(
+            aligned.contains(&format!("MPEGTS:{anchor},LOCAL:00:00:00.000")),
+            "{aligned}"
+        );
+        assert!(
+            (placed(&aligned) - (11.0 + delay_secs)).abs() < 0.001,
+            "{}",
+            placed(&aligned)
+        );
+        // Without the delay the same cue is served 1.48 s early.
+        let undelayed = merge_anchored_segments(&[body.to_string()], anchor as u64, 0);
+        assert!(
+            (placed(&undelayed) - 11.0).abs() < 0.001,
+            "{}",
+            placed(&undelayed)
+        );
     }
 
     /// Cues from two upstream segments merged into one slot keep their
@@ -1903,8 +2027,11 @@ mod tests {
             00:00:00.500 --> 00:00:01.500 line:73%\nHI\n";
         let second = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:1260000,LOCAL:00:00:04.000\n\n\
             00:00:04.500 --> 00:00:05.500 line:79%\nBYE\n";
-        let out =
-            merge_anchored_segments(&[first.to_string(), second.to_string()], 900_000);
+        let out = merge_anchored_segments(
+            &[first.to_string(), second.to_string()],
+            900_000,
+            0,
+        );
         assert!(
             out.contains("X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000"),
             "{out}"
@@ -2163,7 +2290,7 @@ mod tests {
         let body = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:10.000\n\n\
             00:00:12.000 --> 00:00:13.000\nHELLO\n";
         let anchor = 1_000_000u64;
-        let out = merge_anchored_segments(&[body.to_string()], anchor);
+        let out = merge_anchored_segments(&[body.to_string()], anchor, 0);
         // LOCAL is the first cue's frame, the map is the slot anchor.
         assert!(
             out.contains(&format!("MPEGTS:{anchor},LOCAL:00:00:10.000")),
