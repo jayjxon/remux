@@ -2647,6 +2647,53 @@ pub(crate) fn build_progressive_args(
     args
 }
 
+/// The input URL with per-request signing parameters removed, so a provider
+/// that rotates its token does not turn every download into a cache miss.
+/// Parameters that identify the content are kept; known volatile ones
+/// (auth tokens, expiry stamps, signatures) are dropped with their values.
+fn stable_input_url(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.to_string();
+    };
+    const VOLATILE: &[&str] = &[
+        "token",
+        "access_token",
+        "auth",
+        "authorization",
+        "sig",
+        "signature",
+        "expires",
+        "expire",
+        "expiry",
+        "exp",
+        "e",
+        "hdnts",
+        "hdntl",
+        "nva",
+        "nvb",
+        "policy",
+        "key-pair-id",
+        "session",
+        "play_session_id",
+    ];
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(name, _)| {
+            !VOLATILE
+                .iter()
+                .any(|volatile| name.eq_ignore_ascii_case(volatile))
+        })
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    parsed.set_query(None);
+    if !kept.is_empty() {
+        parsed
+            .query_pairs_mut()
+            .extend_pairs(kept);
+    }
+    parsed.to_string()
+}
+
 /// Cache key for a spooled progressive output: a hash of the exact FFmpeg
 /// arguments that produce the bytes, so the key can never drift from what
 /// `build_progressive_args` would run (preset, CRF, tonemapping, track
@@ -2673,6 +2720,15 @@ pub(crate) fn progressive_output_key(params: &ProgressiveTranscodeParams) -> Str
     // `-y` only accompanies a file output (`output_path`); like the
     // destination itself it does not change the bytes.
     args.retain(|arg| arg != "-y");
+    // A rotating signed URL names the same content on every request: hash
+    // its stable identity, not the per-request signature.
+    if let Some(position) = args
+        .iter()
+        .position(|arg| arg == "-i")
+        && let Some(input) = args.get_mut(position + 1)
+    {
+        *input = stable_input_url(input);
+    }
     if let Some(last) = args.last_mut() {
         *last = "<spool-output>".into();
     }
@@ -2847,10 +2903,59 @@ async fn probe_format_duration_secs(path: &std::path::Path) -> Option<f64> {
 /// complete download. An unprobeable duration cannot be judged
 /// and passes (with a warning), so a container ffprobe cannot
 /// measure does not lose its downloads.
+/// Durations measured from spools rejected as truncated, by spool key.
+///
+/// A source whose declared run time is longer than its actual content is
+/// rejected on every attempt, and every attempt deletes its spool: the
+/// download could never succeed. Remembering the measured length lets the
+/// retry validate against what the source really produces instead of the
+/// declaration. Bounded, because keys are content hashes and a long-lived
+/// process could see many.
+static REJECTED_SPOOL_DURATIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, f64>>,
+> = std::sync::LazyLock::new(
+    || std::sync::Mutex::new(std::collections::HashMap::new()),
+);
+
+const MAX_REMEMBERED_REJECTIONS: usize = 256;
+
+fn remember_rejected_spool(key: &str, actual_secs: f64) {
+    let mut ledger = REJECTED_SPOOL_DURATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if ledger.len() >= MAX_REMEMBERED_REJECTIONS {
+        ledger.clear();
+    }
+    ledger.insert(key.to_string(), actual_secs);
+}
+
+/// The run time a spool for `key` should be validated against: the declared
+/// one, unless a previous attempt measured a shorter real length.
+pub(crate) fn validation_expectation(
+    key: &str,
+    declared_secs: Option<f64>,
+) -> Option<f64> {
+    let remembered = REJECTED_SPOOL_DURATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .copied();
+    match (declared_secs, remembered) {
+        (Some(declared), Some(remembered)) if remembered < declared => {
+            warn!(
+                "a previous spool of this source measured {remembered:.1}s, not the declared {declared:.1}s; validating against the measurement"
+            );
+            Some(remembered)
+        }
+        (declared, _) => declared,
+    }
+}
+
 pub async fn wait_progressive_spool(
     mut child: tokio::process::Child,
     dest: &std::path::Path,
     expected_secs: Option<f64>,
+    spool_key: Option<&str>,
 ) -> Result<()> {
     let status = match child
         .wait()
@@ -2881,6 +2986,9 @@ pub async fn wait_progressive_spool(
         match probe_format_duration_secs(dest).await {
             Some(actual) if spool_output_is_truncated(actual, expected) => {
                 let _ = tokio::fs::remove_file(dest).await;
+                if let Some(key) = spool_key {
+                    remember_rejected_spool(key, actual);
+                }
                 anyhow::bail!(
                     "ffmpeg spool truncated: expected {expected:.1}s, got {actual:.1}s"
                 );
@@ -3122,6 +3230,11 @@ fn output_resolution(session: &TranscodeSession) -> Option<(i64, i64)> {
 /// minute of playback, served by slicing cached cues).
 pub(crate) const SUBTITLE_SEGMENT_LENGTH_SECS: i64 = 30;
 
+/// Upper bound on the segments one rendition playlist lists (30 s each, so
+/// ~833 hours). A real item never approaches it; a bogus or EPG-sized run
+/// time does.
+const MAX_SUBTITLE_SEGMENTS: i64 = 100_000;
+
 /// One `#EXT-X-MEDIA:TYPE=SUBTITLES` line per rendition the session
 /// carries, in rendition order. Empty when the session has none
 /// (live, burn-in, no selected text track, or renditions disabled).
@@ -3239,6 +3352,10 @@ pub fn generate_subtitle_playlist(
 /// Static VOD WebVTT rendition playlist over `runtime_ticks`, independent of
 /// any running transcode: the shape Jellyfin serves, shared by locally
 /// transcoded sessions and by upstream HLS master rewrites.
+///
+/// The segment count is capped at [`MAX_SUBTITLE_SEGMENTS`]: a live channel's
+/// run time is an EPG figure and a bad probe can be enormous, and the playlist
+/// is built in memory.
 pub fn generate_subtitle_playlist_for(
     runtime_ticks: i64,
     rendition_count: usize,
@@ -3256,8 +3373,9 @@ pub fn generate_subtitle_playlist_for(
     if runtime_ticks <= 0 || segment_ticks <= 0 {
         return None;
     }
-    let total = runtime_ticks.div_euclid(segment_ticks)
-        + i64::from(runtime_ticks.rem_euclid(segment_ticks) != 0);
+    let total = (runtime_ticks.div_euclid(segment_ticks)
+        + i64::from(runtime_ticks.rem_euclid(segment_ticks) != 0))
+    .min(MAX_SUBTITLE_SEGMENTS);
     let mut buf = format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{SUBTITLE_SEGMENT_LENGTH_SECS}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
     );
@@ -6329,6 +6447,21 @@ mod tests {
         });
         assert_eq!(arg_after(&args, "-f"), Some("mp4"));
         assert!(!args_contains(&args, "-metadata"));
+    }
+
+    #[test]
+    fn spool_key_ignores_rotating_signed_url_parameters() {
+        let mut params = default_progressive();
+        params.input_url =
+            "https://cdn.test/live/42.m3u8?token=aaa&expires=1&channel=42".into();
+        let first = progressive_output_key(&params);
+        params.input_url =
+            "https://cdn.test/live/42.m3u8?token=bbb&expires=2&channel=42".into();
+        assert_eq!(first, progressive_output_key(&params));
+        // A parameter that identifies the content still splits the cache.
+        params.input_url =
+            "https://cdn.test/live/42.m3u8?token=bbb&expires=2&channel=43".into();
+        assert_ne!(first, progressive_output_key(&params));
     }
 
     #[test]

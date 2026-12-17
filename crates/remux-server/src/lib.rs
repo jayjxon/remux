@@ -712,6 +712,11 @@ pub struct Config {
     /// in flight. Zero disables age-based eviction.
     #[serde(default = "default_spool_retention_days")]
     pub spool_retention_days: u32,
+    /// Seconds an HLS download spool may stall without upstream data before
+    /// FFmpeg gives up (`SPOOL_IDLE_TIMEOUT_SECS`, default 15). Zero disables
+    /// the read timeout.
+    #[serde(default = "default_spool_idle_timeout_secs")]
+    pub spool_idle_timeout_secs: u64,
     /// OTLP gRPC endpoint (e.g. `http://jaeger-collector:4317`) to export
     /// tracing spans and metrics to. `None` (the default) disables OTLP
     /// export entirely — normal log output is unaffected either way.
@@ -806,6 +811,10 @@ fn default_log_file_retention_days() -> u32 {
 
 fn default_spool_retention_days() -> u32 {
     3
+}
+
+fn default_spool_idle_timeout_secs() -> u64 {
+    15
 }
 
 fn default_tmdb_base_url() -> String {
@@ -947,6 +956,7 @@ impl Default for Config {
             log_file_max_files: default_log_file_max_files(),
             log_file_retention_days: default_log_file_retention_days(),
             spool_retention_days: default_spool_retention_days(),
+            spool_idle_timeout_secs: default_spool_idle_timeout_secs(),
             otlp_endpoint: None,
             otlp_traces: default_otlp_traces(),
             otlp_protocol: OtlpProtocol::default(),
