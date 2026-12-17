@@ -1801,6 +1801,8 @@ pub struct GetItemsQuery {
     pub enable_rewatching: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
     pub disable_first_episode: Option<bool>,
+    #[serde(skip)]
+    pub exclude_ids: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_next_up_date_cutoff")]
     pub next_up_date_cutoff: Option<String>,
     #[serde(
@@ -9401,6 +9403,8 @@ pub struct ResumeItemsQuery {
     pub recursive: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_favorite: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_active_sessions: Option<bool>,
     #[serde(
         default,
         deserialize_with = "deserialize_separated_str",

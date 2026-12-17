@@ -576,6 +576,22 @@ const LISTED_SIZE_PRECISION_DIVISOR: u64 = 200;
 /// half a step, which exceeds 1/200 below 1 GiB.
 const LISTED_SIZE_ROUNDING_FLOOR: u64 = (1 << 30) / 200;
 
+/// Whether two sizes of what should be the same file differ by more than a
+/// listing's rounding can explain. Sizes under 1 MiB are placeholders, not
+/// video files, and count as unknown, as does a missing size.
+pub(crate) fn sizes_disagree(listed: Option<i64>, other: Option<i64>) -> bool {
+    const PLAUSIBLE: i64 = 1 << 20;
+    let (Some(a), Some(b)) = (
+        listed.filter(|&s| s >= PLAUSIBLE),
+        other.filter(|&s| s >= PLAUSIBLE),
+    ) else {
+        return false;
+    };
+    let tolerance = (a.max(b) as u64 / LISTED_SIZE_PRECISION_DIVISOR)
+        .max(LISTED_SIZE_ROUNDING_FLOOR);
+    a.abs_diff(b) > tolerance
+}
+
 impl StreamInfo {
     pub fn is_p2p(&self) -> bool {
         matches!(self.descriptor, StreamDescriptor::Torrent { .. })
@@ -769,6 +785,20 @@ fn stream_link_mac(media_id: Uuid) -> hmac::Hmac<sha2::Sha256> {
         .expect("HMAC takes a key of any length");
     mac.update(media_id.as_bytes());
     mac
+}
+
+/// The transcoder's own input: a stream link from
+/// [`StreamDescriptor::server_input`] asks the proxy for the Matroska lean
+/// view ([`crate::mkv_lean`]). Any other input comes back unchanged.
+pub(crate) fn lean_input(input: &str) -> std::borrow::Cow<'_, str> {
+    let is_stream_link = input.starts_with("http://127.0.0.1:")
+        && input.contains("/stream/")
+        && input.contains("?token=");
+    if is_stream_link && !input.contains("&lean=") {
+        format!("{input}&lean=1").into()
+    } else {
+        input.into()
+    }
 }
 
 /// The token a `/stream/{id}` link carries. The route is unauthenticated (ffmpeg
@@ -1370,6 +1400,23 @@ mod tests {
     };
     use axum::response::Response;
     use std::path::Path;
+
+    #[test]
+    fn lean_input_marks_only_our_own_stream_links() {
+        let link = "http://127.0.0.1:8096/stream/abc?token=t";
+        assert_eq!(super::lean_input(link), format!("{link}&lean=1"));
+        // Asked once, not twice.
+        let lean = super::lean_input(link).into_owned();
+        assert_eq!(super::lean_input(&lean), lean);
+        // Debrid and other HTTP sources, local files and live inputs stay.
+        for other in [
+            "https://cdn.example.com/stream/abc?token=t",
+            "/media/movie.mkv",
+            "rtsp://127.0.0.1:554/stream/1",
+        ] {
+            assert_eq!(super::lean_input(other), other);
+        }
+    }
 
     #[test]
     fn only_a_reachable_hls_playlist_without_headers_is_passed_through() {

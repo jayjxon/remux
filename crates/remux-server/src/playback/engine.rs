@@ -1077,6 +1077,18 @@ fn audio_map_specifier(params: &TranscodeParams) -> Option<String> {
     })
 }
 
+/// The HLS transcoder's input: the Matroska lean view of our own stream link
+/// (see [`crate::mkv_lean`]), except for a live stream.
+fn transcoder_input(params: &TranscodeParams) -> String {
+    if params.is_live {
+        params
+            .input_url
+            .clone()
+    } else {
+        crate::stream::lean_input(&params.input_url).into_owned()
+    }
+}
+
 /// Build the ffmpeg CLI args for an HLS transcode.
 pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let accel = params
@@ -1182,9 +1194,15 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     } else {
         ("1000000", "1000000")
     };
+    // Info level, each line tagged with its level: the hls muxer's "Opening
+    // 'segment_N.ts' for writing" is how `run_ffmpeg` learns a segment is
+    // complete, and only error lines are kept for reporting (see
+    // `ffmpeg_line`). No banner or progress stats, which are info too.
     let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
         "-v".into(),
-        "error".into(),
+        "level+info".into(),
         "-analyzeduration".into(),
         analyzeduration.into(),
         "-probesize".into(),
@@ -1201,9 +1219,14 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         ),
     );
 
-    // Input seek (fast, before -i) — not applicable to live streams
+    // Input seek (fast, before -i) — not applicable to live streams. None
+    // at zero: a seek makes the Matroska demuxer load its index from the end
+    // of the file, a read a remote source pays for before the first frame.
     if !params.is_live {
-        if let Some(ticks) = params.start_time_ticks {
+        if let Some(ticks) = params
+            .start_time_ticks
+            .filter(|ticks| *ticks > 0)
+        {
             let secs = ticks as f64 / 10_000_000.0;
             args.extend(["-ss".into(), format!("{:.6}", secs)]);
         }
@@ -1234,9 +1257,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     args.extend([
         "-copyts".into(),
         "-i".into(),
-        params
-            .input_url
-            .clone(),
+        transcoder_input(params),
         "-avoid_negative_ts".into(),
         "disabled".into(),
         "-max_muxing_queue_size".into(),
@@ -1572,9 +1593,48 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
 /// Spawn an ffmpeg process, drain its stderr to DEBUG logs, and wait for it
 /// to finish (or be killed via `kill_rx`).  Returns the exit result and the
 /// accumulated stderr text for error reporting.
+/// One line of ffmpeg's level-tagged stderr (`-v level+info`).
+#[derive(Debug, PartialEq, Eq)]
+enum FfmpegLine {
+    /// The hls muxer opened segment N for writing, so N-1 is complete.
+    SegmentOpened(u32),
+    /// An error, fatal or panic line, with its level tag taken out: what
+    /// `-v error` used to print.
+    Error(String),
+    /// Anything else at info or warning level.
+    Other,
+}
+
+fn ffmpeg_line(line: &str) -> FfmpegLine {
+    for tag in ["[error] ", "[fatal] ", "[panic] "] {
+        if let Some(at) = line.find(tag) {
+            return FfmpegLine::Error(format!(
+                "{}{}",
+                &line[..at],
+                &line[at + tag.len()..]
+            ));
+        }
+    }
+    if line.contains("[info] Opening '")
+        && let Some(name) = line
+            .rsplit_once("Opening '")
+            .and_then(|(_, rest)| rest.strip_suffix("' for writing"))
+            .and_then(|path| {
+                path.rsplit(['/', '\\'])
+                    .next()
+            })
+        && (name.ends_with(".ts") || name.ends_with(".m4s"))
+        && let Some(idx) = segment_index(name)
+    {
+        return FfmpegLine::SegmentOpened(idx);
+    }
+    FfmpegLine::Other
+}
+
 async fn run_ffmpeg(
     args: Vec<String>,
     env_overrides: Vec<(String, String)>,
+    segment_tx: Arc<tokio::sync::watch::Sender<Option<u32>>>,
     kill_rx: tokio::sync::oneshot::Receiver<()>,
     monitor_stop_tx: tokio::sync::oneshot::Sender<()>,
     ffmpeg_pid_out: Arc<AtomicU32>,
@@ -1621,11 +1681,20 @@ async fn run_ffmpeg(
                 .next_line()
                 .await
             {
-                if !line.is_empty() {
-                    let line = crate::playback::probe::redact_urls_in(&line);
-                    debug!("ffmpeg: {}", line);
-                    buf.push_str(&line);
-                    buf.push('\n');
+                if line.is_empty() {
+                    continue;
+                }
+                match ffmpeg_line(&line) {
+                    FfmpegLine::SegmentOpened(idx) => {
+                        segment_tx.send_replace(Some(idx));
+                    }
+                    FfmpegLine::Error(line) => {
+                        let line = crate::playback::probe::redact_urls_in(&line);
+                        debug!("ffmpeg: {}", line);
+                        buf.push_str(&line);
+                        buf.push('\n');
+                    }
+                    FfmpegLine::Other => {}
                 }
             }
             let _ = stderr_tx.send(buf);
@@ -1673,6 +1742,9 @@ pub async fn start_transcode(
         let _ = s
             .state_tx
             .send(TranscodeState::Running);
+        // The last run's segments are gone: none of this run's is complete.
+        s.segment_tx
+            .send_replace(None);
     }
 
     tokio::fs::create_dir_all(&params.output_dir)
@@ -1752,9 +1824,19 @@ pub async fn start_transcode(
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v))
                 .collect();
+            let segment_tx = {
+                let s = session_clone
+                    .read()
+                    .await;
+                s.segment_tx
+                    .send_replace(None);
+                s.segment_tx
+                    .clone()
+            };
             let (result, stderr_out) = run_ffmpeg(
                 args,
                 env_overrides,
+                segment_tx,
                 kill_rx,
                 monitor_stop_tx,
                 ffmpeg_pid,
@@ -2274,17 +2356,18 @@ pub(crate) fn build_progressive_args(
         args.extend(["-rw_timeout".into(), timeout.to_string()]);
     }
 
-    // Input seek (fast, before -i)
-    if let Some(ticks) = params.start_time_ticks {
+    // Input seek (fast, before -i); none at zero, as in `build_hls_args`.
+    if let Some(ticks) = params
+        .start_time_ticks
+        .filter(|ticks| *ticks > 0)
+    {
         let secs = ticks as f64 / 10_000_000.0;
         args.extend(["-ss".into(), format!("{:.6}", secs)]);
     }
 
     args.extend([
         "-i".into(),
-        params
-            .input_url
-            .clone(),
+        crate::stream::lean_input(&params.input_url).into_owned(),
     ]);
 
     let tonemap = TonemapOptions {
@@ -3543,6 +3626,60 @@ mod tests {
     }
 
     #[test]
+    fn ffmpeg_lines_report_opened_segments_and_keep_errors() {
+        assert_eq!(
+            ffmpeg_line(
+                "[hls @ 0x5b40db8e3640] [info] Opening '/tmp/t/segment_00041.ts' for writing"
+            ),
+            FfmpegLine::SegmentOpened(41)
+        );
+        assert_eq!(
+            ffmpeg_line(
+                "[hls @ 0x1] [info] Opening 'C:\\remux\\t\\segment_00007.m4s' for writing"
+            ),
+            FfmpegLine::SegmentOpened(7)
+        );
+        // The playlist and the init segment are not segments.
+        assert_eq!(
+            ffmpeg_line(
+                "[hls @ 0x1] [info] Opening '/tmp/t/main.m3u8.tmp' for writing"
+            ),
+            FfmpegLine::Other
+        );
+        assert_eq!(
+            ffmpeg_line("[hls @ 0x1] [info] Opening '/tmp/t/init.mp4' for writing"),
+            FfmpegLine::Other
+        );
+        // Error lines read as `-v error` printed them; the rest is dropped.
+        assert_eq!(
+            ffmpeg_line("[in#0 @ 0x1] [error] Error opening input: Connection refused"),
+            FfmpegLine::Error(
+                "[in#0 @ 0x1] Error opening input: Connection refused".into()
+            )
+        );
+        assert_eq!(
+            ffmpeg_line("[fatal] Conversion failed!"),
+            FfmpegLine::Error("Conversion failed!".into())
+        );
+        assert_eq!(
+            ffmpeg_line("[libx264 @ 0x1] [info] profile High"),
+            FfmpegLine::Other
+        );
+        assert_eq!(
+            ffmpeg_line("[mpegts @ 0x1] [warning] pts < dts"),
+            FfmpegLine::Other
+        );
+    }
+
+    #[test]
+    fn hls_asks_ffmpeg_for_level_tagged_info() {
+        let args = build_hls_args(&default_hls(PathBuf::from("/tmp/test_log_level")));
+        assert_eq!(arg_after(&args, "-v"), Some("level+info"));
+        assert!(args_contains(&args, "-nostats"));
+        assert!(args_contains(&args, "-hide_banner"));
+    }
+
+    #[test]
     fn segment_index_parses_ts_and_m4s_and_rejects_non_segment_files() {
         assert_eq!(segment_index("segment_00042.ts"), Some(42));
         assert_eq!(segment_index("segment_00042.m4s"), Some(42));
@@ -4240,6 +4377,26 @@ mod tests {
     }
 
     #[test]
+    fn hls_start_at_zero_does_not_seek() {
+        let dir = PathBuf::from("/tmp/test_seek_zero");
+        let args = build_hls_args(&TranscodeParams {
+            start_time_ticks: Some(0),
+            ..default_hls(dir)
+        });
+        assert!(!args_contains(&args, "-ss"));
+        assert_eq!(arg_after(&args, "-start_number"), Some("0"));
+    }
+
+    #[test]
+    fn progressive_start_at_zero_does_not_seek() {
+        let args = build_progressive_args(&ProgressiveTranscodeParams {
+            start_time_ticks: Some(0),
+            ..default_progressive()
+        });
+        assert!(!args_contains(&args, "-ss"));
+    }
+
+    #[test]
     fn hls_no_seek_start_number_zero() {
         let dir = PathBuf::from("/tmp/test_noseek");
         let args = build_hls_args(&default_hls(dir));
@@ -4257,6 +4414,7 @@ mod tests {
             input_url: "http://example.invalid/video".into(),
             state: TranscodeState::Running,
             state_tx: Arc::new(tokio::sync::watch::channel(TranscodeState::Running).0),
+            segment_tx: Arc::new(tokio::sync::watch::channel(None).0),
             created_at: std::time::Instant::now(),
             video_codec: video_codec.into(),
             audio_codec: "aac".into(),
@@ -4671,6 +4829,7 @@ mod tests {
             input_url: "http://example.invalid/video".into(),
             state: TranscodeState::Running,
             state_tx: Arc::new(tokio::sync::watch::channel(TranscodeState::Running).0),
+            segment_tx: Arc::new(tokio::sync::watch::channel(None).0),
             created_at: std::time::Instant::now(),
             video_codec: "copy".into(),
             audio_codec: "aac".into(),

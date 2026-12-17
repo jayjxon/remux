@@ -2,7 +2,6 @@ use crate::{
     AppContext, api,
     common::{TickUnit, ToRunTimeTicks},
     db,
-    db::PreProbeQualityExt,
     device_profile::SourceRankingContext,
     ids::{ItemId, StreamGroupId, UserId},
     playback::probe::{
@@ -175,10 +174,19 @@ pub(crate) struct StreamService {
     group_pools: std::collections::HashMap<Uuid, Vec<db::Media>>,
 }
 
-fn quality_ordered_probe_pool(streams: &[db::Media]) -> Vec<db::Media> {
-    let mut pool = streams.to_vec();
-    pool.sort_by_cached_key(|stream| std::cmp::Reverse(stream.quality_weight()));
-    pool
+/// `streams` in the same order, except that releases whose probe failed
+/// recently go last (see `probe_failed_recently`), so neither auto-play nor a
+/// group's pick starts with one.
+fn below_failed_probes(
+    streams: Vec<db::Media>,
+    store: &remux_utils::Store,
+) -> Vec<db::Media> {
+    let (failed, rest): (Vec<_>, Vec<_>) = streams
+        .into_iter()
+        .partition(|s| crate::playback::probe::probe_failed_recently(store, &s.id));
+    rest.into_iter()
+        .chain(failed)
+        .collect()
 }
 
 /// The probe settings PlaybackInfo and a download probe with.
@@ -476,6 +484,12 @@ impl StreamService {
         let raw = self
             .ranked(raw, ranking, prefs)
             .await;
+        let raw = below_failed_probes(
+            raw,
+            &self
+                .ctx
+                .store,
+        );
         let groups = db::StreamGroup::list_enabled(
             &self
                 .ctx
@@ -999,7 +1013,7 @@ impl StreamService {
             };
         }
 
-        let mut probe_pool = all_streams.clone();
+        let probe_pool = all_streams.clone();
 
         let candidates = if specific_requested {
             let sid = requested_id.unwrap();
@@ -1037,9 +1051,9 @@ impl StreamService {
             //
             // Return all versions for the selection UI. `probe_candidates`
             // real-probes the one PlaybackInfo will list first, since that
-            // is the one auto-play plays. Probe fallback tries siblings best
-            // filename quality first.
-            probe_pool = quality_ordered_probe_pool(&all_streams);
+            // is the one auto-play plays. Probe fallback tries the others in
+            // that same order: the media source sort mode, or addon order
+            // when sorting is off.
             all_streams
         };
 
@@ -1137,6 +1151,7 @@ impl StreamService {
             timeout,
             limits.auto_next,
             limits.max_retries,
+            crate::playback::probe::ProbeHedging::for_request(sel.specific_requested),
             pool,
             restrict_resolution,
             false,
@@ -1300,6 +1315,9 @@ impl StreamService {
                 timeout_secs,
                 auto_next,
                 max_retries,
+                crate::playback::probe::ProbeHedging::for_request(
+                    sel.specific_requested,
+                ),
                 pool,
                 restrict_resolution,
                 allow_downloading_clip,
@@ -2915,47 +2933,6 @@ mod tests {
         }
     }
 
-    fn quality_stream(filename: &str) -> db::Media {
-        let mut stream = stream_media(StreamInfo {
-            descriptor: StreamDescriptor::http(format!(
-                "https://example.test/{filename}"
-            )),
-            filename: Some(filename.to_string()),
-            ..Default::default()
-        });
-        stream.id = Uuid::new_v4();
-        stream
-    }
-
-    #[test]
-    fn quality_probe_order_does_not_mutate_addon_order() {
-        let original = vec![
-            quality_stream("Movie.2026.720p.WEBRip.mkv"),
-            quality_stream("Movie.2026.2160p.BluRay.Remux.mkv"),
-            quality_stream("Movie.2026.1080p.WEB-DL.mkv"),
-        ];
-        let original_ids: Vec<_> = original
-            .iter()
-            .map(|stream| stream.id)
-            .collect();
-
-        let probe_pool = quality_ordered_probe_pool(&original);
-        let candidate_ids: Vec<_> = original
-            .iter()
-            .map(|stream| stream.id)
-            .collect();
-        let probe_ids: Vec<_> = probe_pool
-            .iter()
-            .map(|stream| stream.id)
-            .collect();
-
-        assert_eq!(candidate_ids, original_ids);
-        assert_eq!(
-            probe_ids,
-            vec![original_ids[1], original_ids[2], original_ids[0]]
-        );
-    }
-
     #[test]
     fn media_info_from_probe_preserves_torrent_identity_for_http_debrid_stream() {
         let stream = stream_media(StreamInfo {
@@ -3318,8 +3295,13 @@ mod tests {
             "all candidates must remain available for probing and the later ranking sort"
         );
         assert_eq!(
-            selection.probe_pool[0].id, high_quality.id,
-            "probe fallback must try the higher-quality candidate first, not just the first in DB order"
+            selection
+                .probe_pool
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![low_quality.id, high_quality.id],
+            "probe fallback follows the ranked list, not the filenames"
         );
     }
 
@@ -3524,6 +3506,44 @@ mod tests {
         assert_eq!(
             StreamService::selected_stream_for(ctx, "psid-group-request", group_a),
             Some(alive.id)
+        );
+    }
+
+    /// A release whose probe just failed goes below the others, keeping their
+    /// order, so the next PlaybackInfo doesn't start with it again.
+    #[test]
+    fn a_release_whose_probe_failed_goes_last() {
+        let store = remux_utils::Store::new(16);
+        let release = |title: &str| db::Media {
+            id: uuid::Uuid::new_v4(),
+            title: title.to_string(),
+            ..Default::default()
+        };
+        let (broken, second, third) =
+            (release("broken"), release("second"), release("third"));
+        let ranked = vec![broken.clone(), second.clone(), third.clone()];
+        let ids = |streams: Vec<db::Media>| {
+            streams
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            ids(below_failed_probes(ranked.clone(), &store)),
+            vec![broken.id, second.id, third.id]
+        );
+        store.save(
+            format!("probe_failed:{}", broken.id),
+            (),
+            std::time::Duration::from_secs(60),
+        );
+        assert!(crate::playback::probe::probe_failed_recently(
+            &store, &broken.id
+        ));
+        assert_eq!(
+            ids(below_failed_probes(ranked, &store)),
+            vec![second.id, third.id, broken.id]
         );
     }
 }

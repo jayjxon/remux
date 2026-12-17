@@ -29,6 +29,7 @@ pub mod sdks {
 mod addons;
 mod analytics;
 pub mod api;
+pub mod cli;
 mod common;
 pub mod jellyfin_client;
 pub use common::stable_media_uuid;
@@ -41,6 +42,7 @@ pub mod intro;
 mod iptv;
 pub mod localization;
 pub mod logging;
+mod mkv_lean;
 pub mod playback;
 pub mod playback_session;
 pub mod services;
