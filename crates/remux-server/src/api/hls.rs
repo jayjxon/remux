@@ -1972,8 +1972,15 @@ async fn video_timeline(
 }
 
 /// One upstream subtitle segment, through the shared segment cache.
+///
+/// `Some(body)` is the fragment's bytes. `Some` with an empty body means the
+/// upstream no longer has it: the live window moved past it and answered
+/// 404/410. That is not a failure - the playlist listed the fragment, and
+/// dropping the whole rendition over one expired fragment serves nobody.
+/// `None` is a retryable failure (network, 5xx, oversized body), which the
+/// caller answers with an error so the client can retry.
 async fn cached_segment(
-    state: &AppState,
+    store: &remux_utils::Store,
     source: &RenditionSource,
     segment: &crate::playback::hls_master::SubtitleSegment,
     playlist_url: &url::Url,
@@ -1982,9 +1989,7 @@ async fn cached_segment(
     let url = hls_master::resolve_uri(playlist_url, &segment.uri)?;
     let key = segment_cache_key(&url, segment.discontinuity);
     hls_upstream::cached(
-        &state
-            .ctx
-            .store,
+        store,
         key,
         hls_upstream::SEGMENT_TTL,
         |body: &Vec<u8>| body.len() as u32,
@@ -1995,6 +2000,19 @@ async fn cached_segment(
                 .await
             {
                 Ok(document) => Some(document.body),
+                Err(error)
+                    if hls_upstream::upstream_status(&error)
+                        .is_some_and(|status| status.is_gone()) =>
+                {
+                    debug!(
+                        error = %crate::playback::probe::redact_urls_in(&error.to_string()),
+                        "subtitle segment expired upstream"
+                    );
+                    // Cached as a success for the segment TTL: an expired
+                    // fragment stays gone, and re-asking on every request
+                    // would only repeat the 404.
+                    Some(Vec::new())
+                }
                 Err(error) => {
                     debug!(
                         error = %crate::playback::probe::redact_urls_in(&error.to_string()),
@@ -2101,8 +2119,15 @@ async fn upstream_subtitle_playlist_proxy(
                 .iter()
                 .take(5)
             {
-                if let Some(body) =
-                    cached_segment(state, &source, segment, &playlist.1).await
+                if let Some(body) = cached_segment(
+                    &state
+                        .ctx
+                        .store,
+                    &source,
+                    segment,
+                    &playlist.1,
+                )
+                .await
                     && let Some(mpegts) =
                         crate::playback::hls_master::timestamp_map_mpegts(
                             &String::from_utf8_lossy(&body),
@@ -2255,22 +2280,17 @@ pub async fn subtitle_rendition_segment(
                 .collect()
         })
         .unwrap_or_default();
-    let mut bodies: Vec<String> = Vec::with_capacity(subtitle_sequences.len());
-    for subtitle_sequence in &subtitle_sequences {
-        let segment = hls_master::subtitle_segments(&playlist.0)
-            .into_iter()
-            .find(|segment| segment.sequence == *subtitle_sequence)
-            .context_not_found("segment not found")?;
-        let fetched = cached_segment(&state, &source, &segment, &playlist.1)
-            .await
-            .ok_or_else(|| {
-                anyhow::anyhow!("segment unavailable")
-                    .context_bad_gateway("segment unavailable")
-            })?;
-        bodies.push(String::from_utf8_lossy(&fetched).into_owned());
-    }
-    let body = if q.aligned == Some(1) {
-        match video_timeline(
+    let bodies = subtitle_segment_bodies(
+        &state
+            .ctx
+            .store,
+        &source,
+        &playlist,
+        &subtitle_sequences,
+    )
+    .await?;
+    let anchor_pts = if q.aligned == Some(1) {
+        video_timeline(
             &state,
             play_session_id,
             source.start_time_secs,
@@ -2282,36 +2302,13 @@ pub async fn subtitle_rendition_segment(
                 .iter()
                 .find(|entry| entry.sequence == video_sequence)
                 .map(|entry| entry.pts)
-        }) {
-            Some(pts) if pts >= 0 => {
-                // One or several upstream segments in this video slot. The
-                // merge keeps every cue at its own absolute time (the body's
-                // timestamp map frame is preserved through the anchor), so
-                // the slot's anchor only decides the header. Replacing the
-                // map of a single body without moving its LOCAL would shift
-                // every cue by (slot anchor - body map) - several seconds
-                // when the body does not start at the slot start.
-                hls_master::merge_anchored_segments(
-                    &bodies,
-                    pts as u64,
-                    hls_master::subtitle_map_offset(source.segment_container),
-                )
-            }
-            _ => hls_master::rewrite_timestamp_map(
-                bodies
-                    .first()
-                    .map_or("WEBVTT\n\n", String::as_str),
-                source.segment_container,
-            ),
-        }
+        })
+        .filter(|pts| *pts >= 0)
+        .map(|pts| pts as u64)
     } else {
-        hls_master::rewrite_timestamp_map(
-            bodies
-                .first()
-                .map_or("WEBVTT\n\n", String::as_str),
-            source.segment_container,
-        )
+        None
     };
+    let body = subtitle_segment_body(&bodies, anchor_pts, source.segment_container);
     // One cue per settled screen: the upstream stream repaints a roll-up
     // caption every few frames, which clients either flicker through or
     // drop half of. Then one cue at a time: merged bodies can interleave
@@ -2340,6 +2337,88 @@ pub async fn subtitle_rendition_segment(
         .header("Cache-Control", "no-cache")
         .body(Body::from(body))
         .unwrap())
+}
+
+/// The readable bodies of a subtitle slot's upstream `sequences`, in order.
+///
+/// A sequence the upstream playlist no longer lists (the live window moved
+/// past it) and a fragment the upstream answers 404/410 for are skipped: an
+/// aligned playlist names them from an earlier snapshot, and a player must not
+/// lose the whole rendition over one expired fragment. Any other fetch
+/// failure is an error, so the client retries instead of silently losing
+/// captions.
+async fn subtitle_segment_bodies(
+    store: &remux_utils::Store,
+    source: &RenditionSource,
+    playlist: &(String, url::Url),
+    sequences: &[u64],
+) -> Result<Vec<String>> {
+    use crate::playback::hls_master;
+    let segments = hls_master::subtitle_segments(&playlist.0);
+    let mut bodies = Vec::with_capacity(sequences.len());
+    for sequence in sequences {
+        let Some(segment) = segments
+            .iter()
+            .find(|segment| segment.sequence == *sequence)
+        else {
+            // An aligned playlist names upstream sequences from an earlier
+            // snapshot: one below the live window has scrolled out, and is
+            // skipped like an expired fragment. A sequence the upstream never
+            // listed is a bad request.
+            if segments
+                .first()
+                .is_some_and(|first| *sequence >= first.sequence)
+            {
+                return Err(anyhow::anyhow!("segment not found")
+                    .context_not_found("segment not found"));
+            }
+            debug!(sequence, "subtitle segment scrolled out upstream");
+            continue;
+        };
+        let Some(body) = cached_segment(store, source, segment, &playlist.1).await
+        else {
+            return Err(anyhow::anyhow!("segment unavailable")
+                .context_bad_gateway("segment unavailable"));
+        };
+        let body = String::from_utf8_lossy(&body);
+        if !body
+            .trim()
+            .is_empty()
+        {
+            bodies.push(body.into_owned());
+        }
+    }
+    Ok(bodies)
+}
+
+/// The WebVTT a rendition segment answers with, from the bodies read for its
+/// slot (none when every listed fragment is gone) and the slot's video PTS
+/// when the playlist was aligned and the timeline knows it.
+fn subtitle_segment_body(
+    bodies: &[String],
+    anchor_pts: Option<u64>,
+    container: SegmentContainer,
+) -> String {
+    use crate::playback::hls_master;
+    match anchor_pts {
+        // One or several upstream segments in this video slot. The merge
+        // keeps every cue at its own absolute time (the body's timestamp map
+        // frame is preserved through the anchor), so the slot's anchor only
+        // decides the header. Replacing the map of a single body without
+        // moving its LOCAL would shift every cue by (slot anchor - body map)
+        // - several seconds when the body does not start at the slot start.
+        Some(anchor) => hls_master::merge_anchored_segments(
+            bodies,
+            anchor,
+            hls_master::subtitle_map_offset(container),
+        ),
+        None => hls_master::rewrite_timestamp_map(
+            bodies
+                .first()
+                .map_or("WEBVTT\n\n", String::as_str),
+            container,
+        ),
+    }
 }
 
 /// Safari/iOS live TV endpoint: creates the transcode session and returns the
@@ -3475,6 +3554,18 @@ fn not_found_response() -> Response<Body> {
         .unwrap()
 }
 
+/// A valid, cue-less WebVTT segment: what a rendition answers when the
+/// fragment its playlist listed has scrolled out of the live window. A 404
+/// there makes a player drop the whole rendition; an empty segment keeps it.
+fn empty_vtt_response() -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/vtt; charset=utf-8")
+        .header("Cache-Control", "no-cache")
+        .body(Body::from("WEBVTT\n\n"))
+        .unwrap()
+}
+
 /// The transcode session a subtitle rendition request belongs to,
 /// by the PlaySessionId capability in the query — same credential
 /// model as the segment routes, which also carry no auth.
@@ -3802,7 +3893,10 @@ async fn upstream_hls_subtitle_segment(
             return Ok(not_found_response());
         };
         let Some((start, end)) = live_segment_window(&upstream, segment).await else {
-            return Ok(not_found_response());
+            // The playlist listed this fragment a moment ago and the live
+            // window has moved past it: answer a valid empty segment instead
+            // of a 404 that drops the rendition.
+            return Ok(empty_vtt_response());
         };
         let start_ticks = (start * 10_000_000.0) as i64;
         let window_start_ms = (start * 1000.0) as i64;
@@ -7434,5 +7528,140 @@ mod tests {
         assert!(!super::audio_track_changed(None, Some(1), Some(1)));
         assert!(super::audio_track_changed(None, Some(1), Some(2)));
         assert!(!super::audio_track_changed(Some(1), None, Some(-1)));
+    }
+
+    /// A real upstream server for the subtitle segment tests, and the
+    /// rendition source that reads it.
+    async fn subtitle_source(app: axum::Router) -> (super::RenditionSource, url::Url) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let playlist_url =
+            url::Url::parse(&format!("http://{addr}/subs.m3u8")).unwrap();
+        let upstream = crate::playback::hls_upstream::HlsUpstream::new(
+            playlist_url.as_str(),
+            std::collections::HashMap::new(),
+        )
+        .unwrap();
+        (
+            super::RenditionSource {
+                url: playlist_url.clone(),
+                upstream,
+                segment_container: Ts,
+                is_live: true,
+                output_dir: std::path::PathBuf::new(),
+                start_time_secs: 0,
+            },
+            playlist_url,
+        )
+    }
+
+    fn subtitle_playlist(segments: &[(u64, &str)]) -> String {
+        let mut out = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
+        if let Some((first, _)) = segments.first() {
+            out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first}\n"));
+        }
+        for (_, uri) in segments {
+            out.push_str(&format!("#EXTINF:4.000,\n{uri}\n"));
+        }
+        out
+    }
+
+    /// A fragment our playlist listed but the upstream window dropped (404)
+    /// must not fail the rendition: it is skipped, and an all-gone slot is a
+    /// valid cue-less WebVTT segment.
+    #[tokio::test]
+    async fn a_listed_segment_gone_upstream_serves_an_empty_webvtt() {
+        let app = axum::Router::new().route(
+            "/gone.vtt",
+            axum::routing::get(|| async { (axum::http::StatusCode::NOT_FOUND, "") }),
+        );
+        let (source, playlist_url) = subtitle_source(app).await;
+        let store = remux_utils::Store::new(64);
+        let playlist = (subtitle_playlist(&[(392, "gone.vtt")]), playlist_url);
+        // 390 is below the window: scrolled out, skipped like the gone body.
+        let bodies =
+            super::subtitle_segment_bodies(&store, &source, &playlist, &[390, 392])
+                .await
+                .unwrap();
+        assert!(bodies.is_empty(), "{bodies:?}");
+        // 999 was never listed upstream: still a bad request.
+        assert!(
+            super::subtitle_segment_bodies(&store, &source, &playlist, &[999])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            super::subtitle_segment_body(&bodies, None, Ts),
+            "WEBVTT\n\n"
+        );
+        // An aligned slot still names its anchor, with no cues.
+        let aligned = super::subtitle_segment_body(&bodies, Some(900_000), Ts);
+        assert!(
+            aligned.contains("X-TIMESTAMP-MAP=MPEGTS:900000"),
+            "{aligned}"
+        );
+        assert!(!aligned.contains("-->"), "{aligned}");
+        assert!(aligned.starts_with("WEBVTT\n"), "{aligned}");
+    }
+
+    /// Any other upstream failure (5xx, network) stays an error: the client
+    /// retries instead of silently losing captions.
+    #[tokio::test]
+    async fn a_failed_segment_fetch_keeps_the_error_response() {
+        let app = axum::Router::new().route(
+            "/broken.vtt",
+            axum::routing::get(|| async {
+                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "")
+            }),
+        );
+        let (source, playlist_url) = subtitle_source(app).await;
+        let store = remux_utils::Store::new(64);
+        let playlist = (subtitle_playlist(&[(7, "broken.vtt")]), playlist_url);
+        assert!(
+            super::subtitle_segment_bodies(&store, &source, &playlist, &[7])
+                .await
+                .is_err()
+        );
+    }
+
+    /// One fragment gone upstream, the next present: the slot keeps the
+    /// present body's cues instead of failing.
+    #[tokio::test]
+    async fn a_partial_slot_keeps_the_bodies_that_arrived() {
+        let present = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:00:01.000 --> 00:00:02.000\nhello\n";
+        let app = axum::Router::new()
+            .route(
+                "/gone.vtt",
+                axum::routing::get(|| async {
+                    (axum::http::StatusCode::NOT_FOUND, "")
+                }),
+            )
+            .route(
+                "/present.vtt",
+                axum::routing::get(move || async move { present }),
+            );
+        let (source, playlist_url) = subtitle_source(app).await;
+        let store = remux_utils::Store::new(64);
+        let playlist = (
+            subtitle_playlist(&[(392, "gone.vtt"), (393, "present.vtt")]),
+            playlist_url,
+        );
+        let bodies =
+            super::subtitle_segment_bodies(&store, &source, &playlist, &[392, 393])
+                .await
+                .unwrap();
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        let body = super::subtitle_segment_body(&bodies, Some(900_000), Ts);
+        assert!(body.contains("hello"), "{body}");
+        assert!(body.contains("X-TIMESTAMP-MAP=MPEGTS:900000"), "{body}");
     }
 }
