@@ -2502,29 +2502,27 @@ mod tests {
     }
 
     /// One upstream segment in a slot keeps its absolute cue times: the
-    /// header is anchored, but LOCAL moves with it so the cues do not shift
-    /// to the slot start (they often start inside it).
+    /// header is anchored on the slot, and LOCAL is the caption time at
+    /// that anchor, so the cues do not shift to the slot start (they often
+    /// start inside it).
     #[test]
     fn a_single_segment_keeps_its_absolute_cue_times() {
         let body = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:10.000\n\n\
             00:00:12.000 --> 00:00:13.000\nHELLO\n";
         let anchor = 1_000_000u64;
         let out = merge_anchored_segments(&[body.to_string()], anchor, 0);
-        // LOCAL is the first cue's frame, the map is the slot anchor.
+        // The map names the slot anchor; LOCAL is the caption time there.
+        // The body starts 1.111 s before the anchor, so LOCAL is 10 + 1.111,
+        // not the body's own LOCAL.
+        let (anchor_sec, local) = header_map(&out);
         assert!(
-            out.contains(&format!("MPEGTS:{anchor},LOCAL:00:00:10.000")),
+            (anchor_sec - anchor as f64 / 90_000.0).abs() < 0.001,
             "{out}"
         );
-        let cue_start = out
-            .lines()
-            .find_map(|line| {
-                let (start, _) = line.split_once(" --> ")?;
-                parse_vtt_time(start)
-            })
-            .unwrap();
-        // What a client computes: anchor + (cue - LOCAL).
-        let absolute = anchor as f64 / 90_000.0 + (cue_start - 10.0);
-        assert!((absolute - 12.0).abs() < 0.001, "{absolute}");
+        assert!((local - 11.111).abs() < 0.001, "{out}");
+        // What a client computes: anchor + (cue - LOCAL) is still 12 s.
+        let placed = placed_cues(&out);
+        assert!((placed[0] - 12.0).abs() < 0.001, "{placed:?}");
     }
 
     #[test]
